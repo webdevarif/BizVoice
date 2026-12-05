@@ -195,9 +195,10 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
         ("https://api.openai.com/v1", opts.openai_key.clone(), opts.stt_model.clone())
     };
 
+    let (fname, mime) = audio_kind(&bytes);
     let part = reqwest::multipart::Part::bytes(bytes)
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
+        .file_name(fname)
+        .mime_str(mime)
         .map_err(|e| e.to_string())?;
     let mut form = reqwest::multipart::Form::new()
         .text("model", stt_model)
@@ -327,6 +328,18 @@ impl Script {
 }
 
 #[cfg(test)]
+mod audio_kind_tests {
+    #[test]
+    fn sniffs() {
+        assert_eq!(super::audio_kind(b"RIFF\0\0\0\0WAVEfmt ").1, "audio/wav");
+        assert_eq!(super::audio_kind(b"\0\0\0\x20ftypM4A ").1, "audio/mp4");
+        assert_eq!(super::audio_kind(b"OggS\0\x02").1, "audio/ogg");
+        assert_eq!(super::audio_kind(b"ID3\x04").1, "audio/mpeg");
+        assert_eq!(super::audio_kind(b"??").1, "audio/wav");
+    }
+}
+
+#[cfg(test)]
 mod script_tests {
     use super::*;
 
@@ -414,6 +427,29 @@ pub async fn probe_elevenlabs_key(key: &str) -> Value {
     })
 }
 
+/// File name and MIME type for audio bytes, from their magic number. The app's
+/// own recordings are WAV; audio from other callers (the `bizvoice transcribe`
+/// CLI used by Hermes) is often m4a, ogg or mp3, and labelling those as WAV
+/// makes Groq and Gemini reject them.
+pub fn audio_kind(b: &[u8]) -> (&'static str, &'static str) {
+    let at = |i: usize, sig: &[u8]| b.len() >= i + sig.len() && &b[i..i + sig.len()] == sig;
+    if at(0, b"RIFF") && at(8, b"WAVE") {
+        ("audio.wav", "audio/wav")
+    } else if at(4, b"ftyp") {
+        ("audio.m4a", "audio/mp4")
+    } else if at(0, b"OggS") {
+        ("audio.ogg", "audio/ogg")
+    } else if at(0, b"fLaC") {
+        ("audio.flac", "audio/flac")
+    } else if at(0, &[0x1A, 0x45, 0xDF, 0xA3]) {
+        ("audio.webm", "audio/webm")
+    } else if at(0, b"ID3") || (b.len() > 1 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0) {
+        ("audio.mp3", "audio/mpeg")
+    } else {
+        ("audio.wav", "audio/wav")
+    }
+}
+
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 
 /// Transcribe with Gemini (audio understanding). Used only as a fallback.
@@ -433,7 +469,7 @@ pub async fn gemini_stt(client: &reqwest::Client, opts: &PipelineOpts, audio: &[
     }
     let body = serde_json::json!({
         "contents": [{"parts": [
-            {"inline_data": {"mime_type": "audio/wav", "data": base64::engine::general_purpose::STANDARD.encode(audio)}},
+            {"inline_data": {"mime_type": audio_kind(audio).1, "data": base64::engine::general_purpose::STANDARD.encode(audio)}},
             {"text": prompt}
         ]}],
         "generationConfig": {"temperature": 0, "thinkingConfig": {"thinkingBudget": 0}}
@@ -475,9 +511,10 @@ async fn scribe_attempt(
     no_verbatim: bool,
 ) -> Result<String, (String, crate::keys::Failure)> {
     use crate::keys::Failure;
+    let (fname, mime) = audio_kind(audio);
     let part = reqwest::multipart::Part::bytes(audio.to_vec())
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
+        .file_name(fname)
+        .mime_str(mime)
         .map_err(|e| (e.to_string(), Failure::Fatal))?;
     let mut form = reqwest::multipart::Form::new()
         .text("model_id", SCRIBE_MODEL)

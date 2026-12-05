@@ -1341,7 +1341,7 @@ export function Settings() {
           )}
 
           {/* ── ABOUT ── */}
-          {tab === 'diagnostics' && <DiagnosticsTab save={save} flash={flash} />}
+          {tab === 'diagnostics' && <><HermesCard flash={flash} /><DiagnosticsTab save={save} flash={flash} /></>}
 
           {tab === 'about' && (
             <Section title="" description="">
@@ -1503,6 +1503,38 @@ function Select({ value, onChange, options, placeholder, isSearchable = false }:
  * vocabulary suggestions from repeated fixes, export for an AI agent, and an
  * optional AI review of recent events.
  */
+/**
+ * Copy-paste setup for Hermes Agent's voice transcription: Hermes runs
+ * `bizvoice transcribe` as an STT command provider, so voice messages there
+ * use these ElevenLabs keys, rotation, fallback and language.
+ */
+function HermesCard({ flash }: { flash: (k: 'ok' | 'err', m: string) => void }) {
+  const [exe, setExe] = useState('');
+  useEffect(() => { window.api.cliPath?.().then(setExe).catch(() => {}); }, []);
+  if (!exe) return null;
+  const q = (p: string) => (/[\s'"]/.test(p) ? `"${p}"` : p);
+  const cmd = `${q(exe)} transcribe {input_path} --out {output_path}`;
+  const lines = [
+    `hermes config set stt.providers.bizvoice.type command`,
+    `hermes config set stt.providers.bizvoice.command '${cmd}'`,
+    `hermes config set stt.providers.bizvoice.format txt`,
+    `hermes config set stt.providers.bizvoice.timeout 180`,
+    `hermes config set stt.provider bizvoice`,
+  ].join('\n');
+  return (
+    <Section title="Use in Hermes" description="Let Hermes Agent transcribe your voice with BizVoice: same keys, key rotation, backup providers and language as your dictation.">
+      <Card>
+        <HelpText>Run these lines once in Terminal, then restart Hermes. BizVoice does not need to be open.</HelpText>
+        <pre className="mt-2 whitespace-pre-wrap break-all text-[11px] leading-relaxed text-white/85 bg-white/[0.03] rounded-md p-3 border border-white/10 select-text">{lines}</pre>
+        <button
+          className="mt-2 px-3 py-1.5 rounded-md text-[12px] font-semibold border border-white/15 text-white/80 hover:text-white hover:border-white/30"
+          onClick={async () => { await navigator.clipboard.writeText(lines); flash('ok', 'Copied Hermes setup'); }}
+        >Copy</button>
+      </Card>
+    </Section>
+  );
+}
+
 function DiagnosticsTab({ save, flash }: { save: (p: any, m?: string) => Promise<void>; flash: (k: 'ok' | 'err', m: string) => void }) {
   const [original, setOriginal] = useState('');
   const [fixed, setFixed] = useState('');
