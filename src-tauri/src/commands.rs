@@ -585,7 +585,7 @@ pub async fn live_stop(
     let s = current_settings(&app);
     // Empty audio: build_opts only needs the non-audio fields for the refine
     // step, since the transcript already exists.
-    let opts = build_opts(&s, &[], &app, false, force_lang.as_deref());
+    let opts = build_opts(&s, &[], false, force_lang.as_deref());
 
     // Banglish always refines even with AI formatting off — the LLM is what
     // romanizes the Bangla script (mirrors run_pipeline).
@@ -967,6 +967,92 @@ pub fn paste(app: tauri::AppHandle, text: String) -> Result<(), String> {
     // (Shift+Insert for editors/terminals, char-type for browsers, Ctrl+V
     // otherwise). See src/paste.rs — a faithful port of index.ts TYPE_PS_SCRIPT.
     crate::paste::paste_text(&app, text)
+}
+
+/// `bizvoice transcribe <audio> [--out <file>] [--lang <language>]`
+///
+/// Headless speech-to-text for other programs, chiefly Hermes Agent's STT
+/// command provider. Runs the same pipeline as a dictation (the user's
+/// ElevenLabs keys with rotation, Gemini/Groq fallback, vocabulary,
+/// dictionary, selected language) without opening any window. Reads the
+/// settings file directly, so the app does not need to be running.
+///
+/// The transcript goes to `--out` and to stdout. Exit code 0 on success
+/// (an empty transcript is still success), 1 on failure with the reason on
+/// stderr, 2 on bad arguments. `--lang` overrides Settings > Language; it is
+/// ignored when it is "en"/"auto" so Hermes' English default does not
+/// override a Bangla setting.
+pub fn cli_transcribe(args: &[String]) -> i32 {
+    let mut input: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" | "-o" => out = it.next().cloned(),
+            "--lang" | "-l" => lang = it.next().cloned(),
+            "-h" | "--help" => {
+                println!("usage: bizvoice transcribe <audio-file> [--out <transcript.txt>] [--lang <language>]");
+                return 0;
+            }
+            x if input.is_none() && !x.starts_with('-') => input = Some(x.to_string()),
+            x => {
+                eprintln!("bizvoice transcribe: unexpected argument {x:?}");
+                return 2;
+            }
+        }
+    }
+    let Some(input) = input else {
+        eprintln!("usage: bizvoice transcribe <audio-file> [--out <transcript.txt>] [--lang <language>]");
+        return 2;
+    };
+    let audio = match std::fs::read(&input) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("bizvoice transcribe: cannot read {input}: {e}");
+            return 1;
+        }
+    };
+
+    let mut s = default_settings();
+    if let Some(stored) = crate::applog::data_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(SETTINGS_STORE)).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get(SETTINGS_KEY).cloned())
+    {
+        merge_into(&mut s, &stored);
+    }
+    let lang = lang.filter(|l| !matches!(l.trim().to_lowercase().as_str(), "" | "en" | "auto"));
+    let opts = build_opts(&s, &audio, false, lang.as_deref());
+
+    crate::diag::begin("hermes_cli", 0, &opts.input_lang, if opts.use_scribe && !opts.elevenlabs_keys.is_empty() { "elevenlabs" } else { opts.stt_provider.as_str() });
+    let result = tauri::async_runtime::block_on(crate::pipeline::run_pipeline(opts)).map(|t| apply_dictionary(&t, &s));
+    let include_text = s.get("diagLogText").and_then(|v| v.as_bool()).unwrap_or(false);
+    crate::diag::finish(&result, include_text);
+
+    match result {
+        Ok(text) => {
+            if let Some(o) = out {
+                if let Err(e) = std::fs::write(&o, &text) {
+                    eprintln!("bizvoice transcribe: cannot write {o}: {e}");
+                    return 1;
+                }
+            }
+            println!("{text}");
+            0
+        }
+        Err(e) => {
+            applog!("[cli] transcribe failed: {e}");
+            eprintln!("bizvoice transcribe: {e}");
+            1
+        }
+    }
+}
+
+/// Absolute path of this executable, for the "Use in Hermes" command.
+#[tauri::command]
+pub fn cli_path() -> String {
+    std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
 }
 
 /// Called when a recording starts. On macOS, pasting needs the Accessibility
@@ -1947,7 +2033,6 @@ fn build_wav(chunks: &[Vec<u8>], tail_bytes: Option<usize>) -> Vec<u8> {
 fn build_opts(
     s: &Value,
     buf: &[u8],
-    _app: &tauri::AppHandle,
     force_fast_partial_mode: bool,
     force_lang_override: Option<&str>,
 ) -> crate::pipeline::PipelineOpts {
@@ -2111,7 +2196,7 @@ async fn run_fast_partial(
     // 2) Groq? (fastest cloud STT — whisper-large-v3, ~1s latency)
     let groq_key = decode_key(&s, "groqKeyEncrypted");
     if !groq_key.is_empty() {
-        let mut opts = build_opts(&s, &buf, app, true, Some(&pref_lang));
+        let mut opts = build_opts(&s, &buf, true, Some(&pref_lang));
         opts.stt_provider = "groq".to_string();
         opts.stt_model = "whisper-large-v3".to_string();
         // Force-set language explicitly — Groq's Whisper benefits hugely from
@@ -2128,7 +2213,7 @@ async fn run_fast_partial(
     // 3) OpenAI whisper-1 fallback.
     let openai_key = decode_key(&s, "openaiKeyEncrypted");
     if !openai_key.is_empty() {
-        let mut opts = build_opts(&s, &buf, app, true, Some(&pref_lang));
+        let mut opts = build_opts(&s, &buf, true, Some(&pref_lang));
         opts.stt_provider = "openai".to_string();
         if !resolved_lang.is_empty() && resolved_lang != "auto" {
             opts.input_lang = resolved_lang.clone();
@@ -2172,7 +2257,7 @@ async fn run_accurate_final(
         None
     };
 
-    let opts = build_opts(&s, &buf, app, false, Some(&pref_lang));
+    let opts = build_opts(&s, &buf, false, Some(&pref_lang));
     if let Some(model_path) = local_path {
         let cache = app.state::<crate::whisper::WhisperCache>().inner().clone();
         let mp = model_path.to_string_lossy().to_string();

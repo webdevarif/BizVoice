@@ -108,6 +108,11 @@ fn load_dotenv_dev() {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Entry for `bizvoice transcribe ...` (see commands::cli_transcribe).
+pub fn cli_transcribe(args: &[String]) -> i32 {
+    commands::cli_transcribe(args)
+}
+
 pub fn run() {
     applog::install_panic_hook();
     // Pull BIZGROWHUB_API (and friends) from .env.local/.env in dev so the redirect
@@ -245,6 +250,7 @@ pub fn run() {
             commands::log_error,
             commands::set_mic_bar_expanded,
             commands::ensure_paste_permission,
+            commands::cli_path,
             commands::last_dictation_text,
             commands::submit_correction,
             commands::correction_suggestions,

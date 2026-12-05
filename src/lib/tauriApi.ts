@@ -110,6 +110,7 @@ const api: Window['api'] = {
   reviewDiagnostics: () => invoke('review_diagnostics'),
   setMicBarExpanded: (expanded: boolean) => invoke('set_mic_bar_expanded', { expanded }),
   ensurePastePermission: () => invoke('ensure_paste_permission'),
+  cliPath: () => invoke('cli_path'),
 
   // ── Live transcription (realtime STT) ──
   liveStart: (inputLang?: string) => invoke('live_start', { forceLang: inputLang }),
@@ -223,6 +224,7 @@ declare global {
       reviewDiagnostics: () => Promise<string>;
       setMicBarExpanded: (expanded: boolean) => Promise<void>;
       ensurePastePermission: () => Promise<boolean>;
+      cliPath: () => Promise<string>;
       liveStart: (inputLang?: string) => Promise<void>;
       livePush: (chunk: string) => Promise<void>;
       liveStop: (inputLang?: string, durationMs?: number) => Promise<string>;
