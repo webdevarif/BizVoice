@@ -1023,14 +1023,22 @@ pub fn cli_transcribe(args: &[String]) -> i32 {
         merge_into(&mut s, &stored);
     }
     let lang = lang.filter(|l| !matches!(l.trim().to_lowercase().as_str(), "" | "en" | "auto"));
+    let audio_len = audio.len();
     let opts = build_opts(&s, &audio, false, lang.as_deref());
 
     crate::diag::begin("hermes_cli", 0, &opts.input_lang, if opts.use_scribe && !opts.elevenlabs_keys.is_empty() { "elevenlabs" } else { opts.stt_provider.as_str() });
+    crate::diag::note("audio_bytes", serde_json::json!(audio_len));
     let result = tauri::async_runtime::block_on(crate::pipeline::run_pipeline(opts)).map(|t| apply_dictionary(&t, &s));
     let include_text = s.get("diagLogText").and_then(|v| v.as_bool()).unwrap_or(false);
     crate::diag::finish(&result, include_text);
 
     match result {
+        // Hermes treats an empty transcript file as "wrote no output file",
+        // which hides the real reason. Fail with a clear message instead.
+        Ok(text) if text.trim().is_empty() => {
+            eprintln!("No speech detected in the recording ({} KB). Speak a little longer, or check the microphone.", audio_len / 1024);
+            1
+        }
         Ok(text) => {
             if let Some(o) = out {
                 if let Err(e) = std::fs::write(&o, &text) {
