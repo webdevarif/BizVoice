@@ -1,3 +1,8 @@
+// The default of 128 is not enough for `default_settings()`'s `json!` literal in
+// commands.rs — serde_json expands one recursion level per key, so adding a
+// field there is what tips it over.
+#![recursion_limit = "256"]
+
 // BizVoice — Tauri Phase 0 spike.
 //
 // Goal of this file right now is ONLY to de-risk the migration:
@@ -10,10 +15,17 @@
 // The full IPC surface is stubbed in `commands` (Phase 2 skeleton) and wired
 // into the handler below; real logic is filled in per TAURI_MIGRATION.md.
 
+#[macro_use]
+mod applog;
 mod commands;
+mod diag;
+mod keys;
+#[cfg(target_os = "macos")]
+mod macos;
 mod overlay;
 mod paste;
 mod pipeline;
+mod realtime;
 mod whisper;
 
 /// Trivial round-trip so the frontend can confirm the Rust backend is reachable.
@@ -96,7 +108,13 @@ fn load_dotenv_dev() {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Entry for `bizvoice transcribe ...` (see commands::cli_transcribe).
+pub fn cli_transcribe(args: &[String]) -> i32 {
+    commands::cli_transcribe(args)
+}
+
 pub fn run() {
+    applog::install_panic_hook();
     // Pull BIZGROWHUB_API (and friends) from .env.local/.env in dev so the redirect
     // host matches the configured backend instead of the localhost debug fallback.
     #[cfg(debug_assertions)]
@@ -171,6 +189,7 @@ pub fn run() {
         .manage(whisper::WhisperCache::default())
         .manage(commands::PendingUpdate::default())
         .manage(commands::StreamSessions::default())
+        .manage(commands::LiveState::default())
         .setup(|app| {
             // Register the user's configured hotkeys (toggle / PTT / cycle) read
             // from settings, recording them in HotkeyState for the handler above.
@@ -179,8 +198,22 @@ pub fn run() {
             commands::build_tray(app.handle())?;
             // Keep the transparent mic-bar overlay pinned topmost + non-activating.
             overlay::start_micbar_pin(app.handle());
-            // Gate startup: show the mic bar if locally licensed, else login.
+            // Startup: show the mic bar (no account needed).
             commands::startup_gate(app.handle());
+            // Open TLS connections to the STT hosts before the first dictation.
+            tauri::async_runtime::spawn(pipeline::warm_up());
+            // Start the paste helper now: its first launch compiles C# (~1-2s),
+            // which used to land on the first dictation.
+            {
+                let h = app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = paste::ensure_worker(&h) {
+                        applog!("[paste] worker failed to start: {e}");
+                    }
+                });
+            }
+            #[cfg(target_os = "macos")]
+            applog!("[paste] macOS accessibility trusted: {}", macos::accessibility_trusted(false));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -190,6 +223,10 @@ pub fn run() {
             // Phase 2 skeleton — settings & windows
             commands::get_settings,
             commands::set_settings,
+            commands::test_elevenlabs_key,
+            commands::live_start,
+            commands::live_push,
+            commands::live_stop,
             commands::open_settings,
             commands::close_window,
             commands::minimize_window,
@@ -209,17 +246,21 @@ pub fn run() {
             commands::refine_text,
             commands::get_refined_cache,
             commands::get_stats,
+            commands::retry_last,
+            commands::log_error,
+            commands::set_mic_bar_expanded,
+            commands::ensure_paste_permission,
+            commands::cli_path,
+            commands::last_dictation_text,
+            commands::submit_correction,
+            commands::correction_suggestions,
+            commands::dismiss_suggestion,
+            commands::export_diagnostics,
+            commands::review_diagnostics,
             // Local whisper models (Phase 4)
             commands::whisper_list_models,
             commands::whisper_download_model,
             commands::whisper_delete_model,
-            // Auth + license (Phase 5)
-            commands::start_browser_login,
-            commands::cancel_browser_login,
-            commands::logout,
-            commands::auth_status,
-            commands::open_subscribe,
-            commands::open_register,
             // App updates (Phase 5)
             commands::update_info,
             commands::update_download,

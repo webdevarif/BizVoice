@@ -50,6 +50,33 @@ function LogoGlyph({ size = 18, mono = false }: { size?: number; color?: string;
 
 // ── one-time WAV encoder registration ───────────────────────────────────────
 
+/** Presses shorter than this are accidental taps and are ignored. */
+const MIN_RECORDING_MS = 400;
+
+/** Tauri rejects invokes with a plain string, not an Error, so `err.message`
+ *  was undefined and every backend error showed as a generic fallback. */
+function errText(err: unknown, fallback: string): string {
+  if (typeof err === 'string' && err.trim()) return err;
+  const m = (err as { message?: unknown } | null)?.message;
+  if (typeof m === 'string' && m.trim()) return m;
+  return fallback;
+}
+
+/** WebKit (macOS) reports a blocked microphone as "Invalid constraint" or
+ *  NotAllowedError, which tells the user nothing. Say where to fix it. */
+function micError(err: unknown): Error {
+  const name = (err as { name?: string } | null)?.name || '';
+  const msg = errText(err, '');
+  const isMac = /Mac/i.test(navigator.platform || navigator.userAgent);
+  if (name === 'NotAllowedError' || name === 'SecurityError' || /invalid constraint|not allowed|denied/i.test(msg)) {
+    return new Error(isMac
+      ? 'Microphone blocked. Turn on BizVoice in System Settings > Privacy & Security > Microphone, then try again.'
+      : 'Microphone blocked. Allow microphone access for BizVoice in Windows Settings > Privacy > Microphone.');
+  }
+  if (name === 'NotFoundError') return new Error('No microphone found. Plug one in or pick another in Settings > Audio.');
+  return err instanceof Error ? err : new Error(msg || 'Microphone error');
+}
+
 let wavEncoderPromise: Promise<void> | null = null;
 function ensureWavEncoder(): Promise<void> {
   if (!wavEncoderPromise) {
@@ -130,6 +157,14 @@ function drawMicHistory(canvas: HTMLCanvasElement, hist: number[]) {
 
 export function MicBar() {
   const [state,     setState]     = useState<State>('idle');
+  /**
+   * What the realtime socket has produced so far, for display only — never
+   * pasted. Committed phrases are kept separately from the in-progress partial
+   * because a partial resets to '' the moment its phrase commits; showing only
+   * the partial would blank the bar between every sentence.
+   */
+  const [liveDone,  setLiveDone]  = useState('');
+  const [livePart,  setLivePart]  = useState('');
   const [error,     setError]     = useState('');
   const [hasKey,    setHasKey]    = useState(true);
   const [animPhase, setAnimPhase] = useState<'hidden' | 'entering' | 'visible'>('hidden');
@@ -160,10 +195,21 @@ export function MicBar() {
   stateRef.current  = state;
   hasKeyRef.current = hasKey;
 
+  // `state` only becomes 'recording' after the mic, the socket handshake and
+  // the worklet module have all resolved. Two hotkey presses inside that window
+  // would both see 'idle' and start a second session on top of the first,
+  // orphaning its stream and AudioContext. One boolean closes the window.
+  const startingRef = useRef(false);
+
   async function refreshSettings() {
     const s = await window.api.getSettings();
-    // Ready if: local mode (no key needed), or the active cloud provider has a key
-    const ready = !!s.useLocalWhisper || (s.sttProvider === 'groq' ? !!s.hasGroqKey : !!s.hasKey);
+    // Ready if: local mode (no key needed), premium Scribe with at least one of
+    // the user's own ElevenLabs keys (which overrides the provider entirely and
+    // needs no OpenAI/Groq key), or the active cloud provider has a key.
+    const ready =
+      !!s.useLocalWhisper ||
+      (!!s.useScribe && !!s.hasElevenlabsKeys) ||
+      (s.sttProvider === 'groq' ? !!s.hasGroqKey : !!s.hasKey);
     setHasKey(ready);
     hasKeyRef.current = ready;
     if (s.theme) setTheme(s.theme);
@@ -187,6 +233,34 @@ export function MicBar() {
       setTheme(theme as any);
       setWidgetStyle(widgetStyle as any);
     });
+    // This window is non-focusable, so the focus listener below effectively
+    // never fires — the push from set_settings is what actually keeps the
+    // "No API Key" state current after the user saves a key.
+    const removeSettings = window.api.onSettingsChange?.(() => { refreshSettings(); });
+    // Partials are display-only and are replaced wholesale as the server
+    // revises its guess; the pasted text comes from live_stop, not from these.
+    const removeLive = window.api.onLivePartial?.((text) => { setLivePart(text ?? ''); });
+    // A commit finalises the phrase the partials were guessing at, so it moves
+    // from the partial slot into the settled text.
+    const removeLiveDone = window.api.onLiveCommitted?.((text) => {
+      const t = (text ?? '').trim();
+      setLivePart('');
+      if (t) setLiveDone(prev => (prev ? `${prev} ${t}` : t));
+    });
+    // The socket only reports terminal errors — a close with a reason, or a
+    // read failure. Either way the session is over, so stop now: every further
+    // word would go into a dead socket and be lost without the user knowing.
+    // The socket died (spent key, rate limit, network). Keep recording: the
+    // Rust side keeps every audio chunk and transcribes the whole session
+    // through the batch path at stop, so nothing the user says is lost. Only
+    // the live preview stops updating.
+    const removeLiveErr = window.api.onLiveError?.(() => {
+      setLivePart('Preview paused. Keep talking, all of it will be transcribed.');
+    });
+    // Notices from the backend outside a recording (e.g. tray retry failed).
+    const removeNotice = window.api.onDictationNotice?.((msg) => {
+      showError(msg || 'Something went wrong');
+    });
     refreshSettings();
     window.addEventListener('focus', refreshSettings);
     return () => {
@@ -194,6 +268,11 @@ export function MicBar() {
       removePttStart();
       removePttStop();
       removeAppearance();
+      removeSettings?.();
+      removeLive?.();
+      removeLiveDone?.();
+      removeLiveErr?.();
+      removeNotice?.();
       window.removeEventListener('focus', refreshSettings);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -270,7 +349,10 @@ export function MicBar() {
       return await tryGet(primary);
     } catch {
       try { return await tryGet(fallback); }
-      catch { return await tryGet(undefined); }
+      catch (e) {
+        try { return await tryGet(undefined); }
+        catch (last) { throw micError(last); }
+      }
     }
   }
 
@@ -279,8 +361,9 @@ export function MicBar() {
   async function submitB64(b64: string) {
     window.api.muteSystem(false);
     const durationMs = recStartRef.current ? Date.now() - recStartRef.current : 0;
-    // Ignore recordings shorter than 1s — go straight back to idle, no processing
-    if (durationMs < 1000) {
+    // A tap under MIN_RECORDING_MS is an accidental press, not speech. Short
+    // replies like "hya" or "ok" are longer than that, so they still go through.
+    if (durationMs < MIN_RECORDING_MS) {
       setState('idle');
       return;
     }
@@ -291,13 +374,13 @@ export function MicBar() {
         setState('done');
         await window.api.paste(text);
         await new Promise(r => setTimeout(r, 1000));
+        setState('idle');
+      } else {
+        showNothingHeard();
       }
-      setState('idle');
     } catch (err: any) {
       const msg = err?.message || (typeof err === 'string' ? err : '') || 'Transcription failed';
-      setError(msg);
-      setState('error');
-      setTimeout(() => setState('idle'), 3000);
+      showError(msg);
     }
   }
 
@@ -313,7 +396,10 @@ export function MicBar() {
       try {
         const b64 = await float32ToWavBase64(audio, 16000);
         return await window.api.transcribe(b64, durationMs);
-      } catch {
+      } catch (err: any) {
+        // Keep dictating, but remember it: the user is told at stop.
+        failedSegRef.current += 1;
+        lastSegErrRef.current = errText(err, 'unknown error');
         return '';
       }
     })();
@@ -349,8 +435,8 @@ export function MicBar() {
       stopStream();
       const durationMs = recStartRef.current ? Date.now() - recStartRef.current : 0;
       const blob = new Blob(chunksRef.current, { type: 'audio/wav' });
-      // Too short or no audio — silently return to idle, no processing
-      if (durationMs < 1000 || !blob.size) {
+      // Accidental tap or no audio: back to idle, no processing.
+      if (durationMs < MIN_RECORDING_MS || !blob.size) {
         window.api.muteSystem(false);
         setState('idle');
         return;
@@ -404,6 +490,7 @@ export function MicBar() {
     // Fresh paste queue for this session.
     queueRef.current = Promise.resolve();
     pastedCountRef.current = 0;
+    failedSegRef.current = 0;
 
     const { MicVAD } = await import('@ricky0123/vad-web');
     const vad = await MicVAD.new({
@@ -459,6 +546,11 @@ export function MicBar() {
       stopAnalyser();
       stopStream();
       window.api.muteSystem(false);
+      if (failedSegRef.current > 0) {
+        const n = failedSegRef.current;
+        showError(`${n} phrase${n > 1 ? 's' : ''} failed: ${lastSegErrRef.current}`);
+        return;
+      }
       setState('idle');
       return;
     }
@@ -474,37 +566,186 @@ export function MicBar() {
     }
   }
 
+  // ── Live preview (ElevenLabs realtime) ───────────────────────────────────
+  //
+  // Streams 16 kHz PCM straight to the realtime socket and shows partials as
+  // they land. Nothing is pasted until the user stops — the committed segments
+  // are joined, refined and pasted once, exactly as the batch path does. That
+  // keeps the paste, refine, dictionary and Banglish behaviour identical; the
+  // only thing that changes is that the user can see the text forming.
+
+  const liveNodeRef = useRef<AudioWorkletNode | null>(null);
+  /** Set when the socket dies; shown after the salvaged text is pasted. */
+  const liveErrRef  = useRef<string>('');
+  /** Live-dictation phrases that failed to transcribe this session. */
+  const failedSegRef   = useRef(0);
+  const lastSegErrRef  = useRef('');
+
+  const errTimerRef = useRef<number | null>(null);
+
+  /**
+   * Show an error the user can actually read: the window grows upward into a
+   * card above the pill with the full message, stays 8s (click to dismiss),
+   * and the message is written to the log (tray > Open Log). The pill alone is
+   * ~210px wide, so errors used to be cut to a few characters, or invisible
+   * in the icon-only styles.
+   */
+  function showError(msg: string) {
+    const text = (msg || 'Something went wrong').trim();
+    setError(text);
+    setState('error');
+    void window.api.logError?.(text);
+    void window.api.setMicBarExpanded?.(true);
+    if (errTimerRef.current) window.clearTimeout(errTimerRef.current);
+    errTimerRef.current = window.setTimeout(clearError, 8000);
+  }
+
+  function clearError() {
+    if (errTimerRef.current) window.clearTimeout(errTimerRef.current);
+    errTimerRef.current = null;
+    void window.api.setMicBarExpanded?.(false);
+    setError('');
+    if (stateRef.current === 'error') setState('idle');
+  }
+
+  /** The recording held no words. Say so instead of silently going idle. */
+  function showNothingHeard() {
+    showError("Didn't catch that. Tray > Retry Last Dictation tries again.");
+  }
+
+  async function startLiveRecording(s: Awaited<ReturnType<typeof window.api.getSettings>>) {
+    if (s.muteWhileRecording) window.api.muteSystem(true);
+    const stream = await getMicStream(s);
+    streamRef.current = stream;
+
+    // Open the socket BEFORE touching audio: if no key connects, fall back to
+    // the batch recorder rather than dropping the user's words on the floor.
+    await window.api.liveStart(s.inputLang);
+
+    startAnalyser(stream);
+    const ctx = audioCtxRef.current!;
+    await ctx.audioWorklet.addModule('/pcm16-worklet.js');
+    const node = new AudioWorkletNode(ctx, 'pcm16');
+    liveNodeRef.current = node;
+
+    node.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+      const bytes = new Uint8Array(e.data);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      // Fire-and-forget: awaiting here would let a slow IPC back up the audio
+      // thread's message queue.
+      window.api.livePush(btoa(bin)).catch(() => {});
+    };
+
+    ctx.createMediaStreamSource(stream).connect(node);
+    // Not connected to the destination — this taps audio, it doesn't play it.
+
+    setLiveDone('');
+    setLivePart('');
+    liveErrRef.current = '';
+    recStartRef.current = Date.now();
+    setState('recording');
+  }
+
+  async function stopLiveRecording() {
+    // Single entry: the hotkey and the socket-death handler can both land here,
+    // and stopping twice would call live_stop on an already-taken session.
+    const node = liveNodeRef.current;
+    if (!node) return;
+    liveNodeRef.current = null;
+
+    node.port.postMessage('stop');
+    node.disconnect();
+    stopAnalyser();
+    stopStream();
+    window.api.muteSystem(false);
+
+    const durationMs = recStartRef.current ? Date.now() - recStartRef.current : 0;
+    setState('processing');
+    try {
+      // live_stop recovers a failed socket itself (full audio through the
+      // batch path), so a text here is always the complete dictation.
+      const text = await window.api.liveStop(undefined, durationMs);
+      setLiveDone('');
+      setLivePart('');
+      if (text) {
+        setState('done');
+        await window.api.paste(text);
+        await new Promise(r => setTimeout(r, 1000));
+        setState('idle');
+      } else if (durationMs >= MIN_RECORDING_MS) {
+        showNothingHeard();
+      } else {
+        setState('idle');
+      }
+    } catch (err: any) {
+      setLiveDone('');
+      setLivePart('');
+      liveErrRef.current = '';
+      showError(errText(err, 'Live transcription failed'));
+    }
+  }
+
   // ── unified API ──────────────────────────────────────────────────────────
 
   async function startRecording() {
+    if (startingRef.current) return;
+    startingRef.current = true;
     try {
-      setError('');
+      if (errTimerRef.current) clearError(); else setError('');
+      // macOS: shows the Accessibility prompt on the first dictation, while
+      // there is still time to allow it before this recording pastes.
+      void window.api.ensurePastePermission?.();
       const s = await window.api.getSettings();
+      // Live preview needs premium Scribe and a key. Local mode wins over it,
+      // exactly as it does on the batch path (transcribe resolves the on-device
+      // model before it ever reaches the Scribe branch) — otherwise choosing
+      // "Private, offline" would still stream the mic to ElevenLabs, and the
+      // live toggle is hidden in Settings once local is on, so it could not
+      // even be turned back off.
+      if (!s.useLocalWhisper && s.liveTranscript && s.useScribe && s.hasElevenlabsKeys) {
+        try {
+          await startLiveRecording(s);
+          return;
+        } catch (e) {
+          // Socket refused (spent key, offline). Fall through to the batch
+          // recorder rather than failing the user's dictation outright.
+          stopStream();
+          stopAnalyser();
+        }
+      }
       // Live dictation needs the continuous VAD even if auto-stop is off.
       if (s.autoStop || s.liveDictation) await startVADRecording(s);
       else                               await startMediaRecording(s);
     } catch (err: any) {
-      setError(err?.message ?? 'Mic error');
-      setState('error');
-      setTimeout(() => setState('idle'), 2500);
+      // Both starters take the mic and open an AudioContext before their last
+      // fallible awaits, so a rejection here would otherwise leave the capture
+      // indicator lit and the rAF loop running for the life of the app. All
+      // three are idempotent.
+      stopStream();
+      stopAnalyser();
+      window.api.muteSystem(false);
+      showError(errText(err, 'Mic error'));
+    } finally {
+      startingRef.current = false;
     }
   }
 
   function stopRecording() {
-    if (micVADRef.current) stopVADRecording();
-    else                   stopMediaRecording();
+    if      (liveNodeRef.current) void stopLiveRecording();
+    else if (micVADRef.current)   stopVADRecording();
+    else                          stopMediaRecording();
   }
 
   function toggle() {
     if (!hasKeyRef.current) {
-      setError('No API key — open Settings');
-      setState('error');
-      setTimeout(() => setState('idle'), 3000);
+      showError('No API key — open Settings');
       return;
     }
     const s = stateRef.current;
     if      (s === 'recording') stopRecording();
-    else if (s === 'idle')      startRecording();
+    // An error card on screen must not block the next dictation.
+    else if (s === 'idle' || s === 'error') { if (s === 'error') clearError(); startRecording(); }
   }
 
   // ── drag ──────────────────────────────────────────────────────────────────
@@ -535,11 +776,15 @@ export function MicBar() {
   const noKey = !hasKey && state === 'idle';
   const isRec = state === 'recording';
 
+  // The bar is only ~210px wide, so the live preview shows as its tail — the
+  // words just spoken — rather than a truncated beginning that stops updating.
+  const livePreview = [liveDone, livePart].filter(Boolean).join(' ');
+  const liveTail = livePreview.length > 34 ? `…${livePreview.slice(-34)}` : livePreview;
+
   const stateLabel =
-    isRec                  ? 'Listening'    :
     state === 'processing' ? 'Processing'   :
     state === 'done'       ? 'Pasted'       :
-    state === 'error'      ? (error || 'Error') :
+    state === 'error'      ? 'Error' :
     noKey                  ? 'No API Key'   :
     'Transcript';
 
@@ -556,6 +801,18 @@ export function MicBar() {
 
   return (
     <div className="w-full h-full flex flex-col items-center justify-end p-1" onMouseDown={onDragStart}>
+      {state === 'error' && error && (
+        <div
+          className={`nodrag mb-1.5 w-full max-w-[300px] rounded-xl px-3 py-2 text-[12px] leading-[1.35] cursor-pointer select-text shadow-lg border ${
+            lightText ? 'bg-white text-zinc-800 border-red-300' : 'bg-zinc-900/95 text-zinc-100 border-red-500/40'
+          }`}
+          style={{ display: '-webkit-box', WebkitLineClamp: 5, WebkitBoxOrient: 'vertical', overflow: 'hidden', wordBreak: 'break-word' }}
+          title="Click to dismiss. Full text: tray > Open Log"
+          onClick={clearError}
+        >
+          <span className="font-semibold text-red-400">Error: </span>{error}
+        </div>
+      )}
       <div
         className={`glow-wrap ${themeClass} ${glowClass} cursor-grab active:cursor-grabbing ${animPhase === 'entering' ? 'pill-enter' : ''}`}
         onAnimationEnd={() => setAnimPhase('visible')}
@@ -583,8 +840,22 @@ export function MicBar() {
             </span>
           </span>
 
-          {/* Right side: label or waveform — only in logoText mode (or while recording) */}
-          {isRec ? (
+          {/* Right side: live caption, waveform, or label. The caption replaces
+              the waveform once the socket has produced text — the label element
+              below never mounts while recording, so it cannot carry it. Pinned
+              right inside a clipped box so the newest words stay on screen and
+              older ones slide off the left, the way captions read. */}
+          {isRec && showText && liveTail ? (
+            <div className="relative overflow-hidden" style={{ width: 130, height: 16 }}>
+              <span
+                className={`absolute right-0 top-0 whitespace-nowrap text-[12px] leading-4 font-medium select-none ${
+                  lightText ? 'text-zinc-700' : 'text-zinc-100'
+                }`}
+              >
+                {liveTail}
+              </span>
+            </div>
+          ) : isRec ? (
             <div className={`flex items-center ${showText ? 'px-0.5' : 'pl-1.5'}`} style={{ height: 16 }}>
               {/* Scrolling-history waveform (variant C) — icon left untouched. */}
               <canvas ref={canvasRef} style={{ width: 54, height: 16, display: 'block' }} />

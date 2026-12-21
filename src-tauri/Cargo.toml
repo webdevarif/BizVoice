@@ -1,6 +1,6 @@
 [package]
 name = "bizvoice"
-version = "0.1.25"
+version = "0.4.1"
 description = "BizVoice - AI voice typing (Tauri)"
 authors = ["BizVoice"]
 edition = "2021"
@@ -16,7 +16,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 # tray-icon: system tray + menu (Phase 3), replacing Electron's Tray/Menu.
-tauri = { version = "2", features = ["tray-icon", "devtools"] }
+# macos-private-api: the mic bar is a transparent window, which macOS only
+# allows through the private API (must match app.macOSPrivateApi in tauri.conf).
+tauri = { version = "2", features = ["tray-icon", "devtools", "macos-private-api"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Phase 2: local settings/history persistence (mirrors the Electron app's electron-store).
@@ -27,6 +29,14 @@ tauri-plugin-global-shortcut = "2"
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "json", "rustls-tls"] }
 base64 = "0.22"
 regex = "1"
+# Live transcription (ElevenLabs realtime STT over WSS). rustls to match the
+# reqwest backend above — rustls 0.23 / tokio-rustls 0.26 are already in the
+# lock via reqwest, so this adds no second TLS stack. `tokio` and `futures-util`
+# are likewise already present transitively; named here because the realtime
+# module uses mpsc and StreamExt/SinkExt directly.
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 # Phase 3/5 plugins: auth links, update prompts, auto-update, autostart, single-instance, clipboard.
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
@@ -43,6 +53,12 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# macOS paste: synthetic Cmd+V (CGEvent) and the Accessibility check it needs.
+# Same versions tao/wry already pull in, so nothing new is downloaded.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
+core-foundation = "0.10"
 
 # Local STT (Phase 4) — behind the `local-whisper` feature. whisper-rs = Rust
 # bindings to whisper.cpp; consumes the SAME ggml-*.bin models the app downloads
@@ -71,7 +87,9 @@ debug = false
 # on this low-RAM machine. The installer size win comes from WebView2 (no bundled
 # Chromium) — not LTO — so keep the first installer build fast. Re-enable
 # `lto = true` + `codegen-units = 1` for the final shipping build to trim a few MB.
-panic = "abort"
+# unwind, not abort: a panic in one command or task must fail that dictation,
+# not close the app (abort killed the whole process with no trace).
+panic = "unwind"
 opt-level = "s"
 strip = true
 codegen-units = 16

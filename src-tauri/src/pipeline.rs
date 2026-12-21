@@ -1,7 +1,7 @@
 // Phase 4: cloud transcription pipeline — ported from electron/main/pipeline.ts.
 //
 // First cut: OpenAI / Groq Whisper STT (multipart) + OpenAI-compatible GPT
-// refine (chat/completions). Custom provider, BizGrowHub-Bangla proxy, and
+// refine (chat/completions). Custom provider and
 // local whisper (whisper-rs) are layered on next. All providers are
 // OpenAI-compatible HTTP, so a single reqwest path parametrised by base URL +
 // key + model covers OpenAI, Groq, and custom.
@@ -25,10 +25,57 @@ pub struct PipelineOpts {
     pub skip_gpt: bool,
     pub style_prompt: String,
     pub vocabulary: String,      // custom terms/names → Whisper STT prompt bias
-    pub use_scribe: bool,        // premium ElevenLabs Scribe STT via the proxy
-    pub use_better_bangla: bool, // route Bangla through BizGrowHub's tuned ASR
-    pub auth_token: String,      // BizGrowHub JWT (auth for the Bangla proxy)
-    pub api_base: String,        // BizGrowHub base URL (e.g. https://bizgrowhub.shop)
+    pub use_scribe: bool,        // premium ElevenLabs Scribe STT (user's own keys)
+    /// The user's ElevenLabs keys as (label, key), tried in order. More than one
+    /// lets dictation survive an account running out of credits mid-session.
+    pub elevenlabs_keys: Vec<(String, String)>,
+    /// When every ElevenLabs key fails, transcribe with Groq Whisper instead of
+    /// failing the dictation (needs a Groq key).
+    pub stt_fallback: bool,
+    /// Ask Scribe to drop fillers and false starts.
+    pub no_verbatim: bool,
+    /// Google AI Studio key: first fallback when Scribe fails (good Bangla).
+    pub gemini_key: String,
+}
+
+/// One HTTP client for the whole app. Reusing it keeps TLS connections to the
+/// STT providers alive between dictations, so only the first request pays
+/// for the handshake.
+pub fn http() -> &'static reqwest::Client {
+    static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Open connections to the STT hosts ahead of the first dictation.
+pub async fn warm_up() {
+    for url in ["https://api.elevenlabs.io/v1/models", "https://api.groq.com/openai/v1/models"] {
+        let _ = http().head(url).timeout(Duration::from_secs(5)).send().await;
+    }
+}
+
+/// Split the user's vocabulary ("Next.js, Supabase\nSurfacly") into terms.
+pub fn vocab_terms(vocab: &str, max_len: usize, max_count: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in vocab.split(|c| c == ',' || c == '\n' || c == ';') {
+        let t = t.trim();
+        if t.is_empty() || t.chars().count() >= max_len || t.split_whitespace().count() > 5 {
+            continue;
+        }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+        if out.len() >= max_count {
+            break;
+        }
+    }
+    out
 }
 
 /// Subset of pipeline.ts LANG_TO_ISO (app label → ISO-639-1). Returns None for
@@ -69,18 +116,56 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
         return Err(format!("Audio too short ({} bytes). Try again.", bytes.len()));
     }
 
-    let client = reqwest::Client::new();
+    let client = http();
     let iso = to_iso(&opts.input_lang);
 
-    // ── Premium STT — ElevenLabs Scribe via the BizGrowHub proxy ───────────
+    // ── Premium STT — ElevenLabs Scribe, direct with the user's own keys ────
     // Best-in-class accuracy. Takes priority over the other STT paths when on
-    // and the user is signed in. No fallback: the user chose premium, so we
-    // surface failures instead of silently dropping to a weaker model.
-    if opts.use_scribe && !opts.auth_token.is_empty() {
-        let raw = scribe_stt(&client, &opts, &bytes).await?;
+    // and at least one key is saved. No fallback to Whisper: the user chose
+    // premium, so we surface failures instead of silently returning worse text.
+    let mut force_groq = false;
+    if opts.use_scribe && !opts.elevenlabs_keys.is_empty() {
+        let raw = match scribe_stt(client, &opts, &bytes).await {
+            Ok(t) => t,
+            // Gemini first: it handles Bangla far better than Whisper, which
+            // returns phonetic gibberish for long Bangla speech.
+            Err(e) if opts.stt_fallback && !opts.gemini_key.is_empty() => {
+                applog!("[stt] scribe failed, falling back to Gemini: {e}");
+                crate::diag::note("fallback", serde_json::json!("gemini"));
+                crate::diag::note("fallback_reason", serde_json::json!(e.chars().take(200).collect::<String>()));
+                let t0 = std::time::Instant::now();
+                match gemini_stt(client, &opts, &bytes).await {
+                    Ok(t) => {
+                        crate::diag::note("stt_ms", serde_json::json!(t0.elapsed().as_millis() as u64));
+                        t
+                    }
+                    Err(ge) if !opts.groq_key.is_empty() => {
+                        applog!("[stt] gemini failed, falling back to Groq: {ge}");
+                        crate::diag::note("fallback", serde_json::json!("groq"));
+                        crate::diag::note("gemini_error", serde_json::json!(ge.chars().take(200).collect::<String>()));
+                        force_groq = true;
+                        String::new()
+                    }
+                    Err(ge) => return Err(format!("{e} Gemini fallback failed too: {ge}")),
+                }
+            }
+            // Every key failed. Rather than lose the dictation, fall back to
+            // Groq Whisper when the user allows it and has a key.
+            Err(e) if opts.stt_fallback && !opts.groq_key.is_empty() => {
+                applog!("[stt] scribe failed, falling back to Groq: {e}");
+                crate::diag::note("fallback", serde_json::json!("groq"));
+                crate::diag::note("fallback_reason", serde_json::json!(e.chars().take(200).collect::<String>()));
+                force_groq = true;
+                String::new()
+            }
+            Err(e) => return Err(e),
+        };
         let raw = raw.trim().to_string();
+        if force_groq {
+            // fall through to the Whisper path below
+        } else {
         #[cfg(debug_assertions)]
-        eprintln!("[stt] scribe raw = {raw:?}");
+        applog!("[stt] scribe raw = {raw:?}");
         if raw.is_empty() {
             return Ok(String::new());
         }
@@ -90,32 +175,12 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
             return Ok(raw);
         }
         return Ok(gpt_refine(&opts, raw).await);
-    }
-
-    // ── Improved Bangla transcription ──────────────────────────────────────
-    // When the user enables it AND is speaking Bangla AND is signed in, route
-    // the audio through BizGrowHub's Bangla-tuned ASR (HF BanglaASR) using their
-    // login token — far more accurate than Whisper for Bangla. No fallback to
-    // Whisper on error: the user explicitly chose this model, so we surface the
-    // failure instead of silently returning the garbled Whisper output.
-    if opts.use_better_bangla && iso.as_deref() == Some("bn") && !opts.auth_token.is_empty() {
-        let raw = better_bangla_stt(&client, &opts, &bytes).await?;
-        let raw = raw.trim().to_string();
-        #[cfg(debug_assertions)]
-        eprintln!("[stt] better-bangla raw = {raw:?}");
-        if raw.is_empty() {
-            return Ok(String::new());
         }
-        // Banglish needs the LLM to romanize, so it always refines even when
-        // "AI Formatting" is off — otherwise you'd get raw Bangla script.
-        if opts.skip_gpt && !opts.input_lang.eq_ignore_ascii_case("banglish") {
-            return Ok(raw);
-        }
-        return Ok(gpt_refine(&opts, raw).await);
     }
 
     // ── STT (OpenAI or Groq, both OpenAI-compatible /audio/transcriptions) ──
-    let (stt_base, stt_key, stt_model) = if opts.stt_provider == "groq" && !opts.groq_key.is_empty() {
+    let use_groq = (force_groq || opts.stt_provider == "groq") && !opts.groq_key.is_empty();
+    let (stt_base, stt_key, stt_model) = if use_groq {
         (
             "https://api.groq.com/openai/v1",
             opts.groq_key.clone(),
@@ -130,9 +195,10 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
         ("https://api.openai.com/v1", opts.openai_key.clone(), opts.stt_model.clone())
     };
 
+    let (fname, mime) = audio_kind(&bytes);
     let part = reqwest::multipart::Part::bytes(bytes)
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
+        .file_name(fname)
+        .mime_str(mime)
         .map_err(|e| e.to_string())?;
     let mut form = reqwest::multipart::Form::new()
         .text("model", stt_model)
@@ -150,7 +216,7 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
         .post(format!("{stt_base}/audio/transcriptions"))
         .bearer_auth(&stt_key)
         .multipart(form)
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(25))
         .send()
         .await
         .map_err(|e| format!("STT request failed: {e}"))?;
@@ -168,7 +234,7 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
         .trim()
         .to_string();
     #[cfg(debug_assertions)]
-    eprintln!("[stt] cloud ({}) raw = {raw:?}", opts.stt_provider);
+    applog!("[stt] cloud ({}) raw = {raw:?}", opts.stt_provider);
 
     if raw.is_empty() {
         return Ok(String::new());
@@ -181,96 +247,403 @@ pub async fn run_pipeline(opts: PipelineOpts) -> Result<String, String> {
     Ok(gpt_refine(&opts, raw).await)
 }
 
-/// Transcribe Bangla audio via BizGrowHub's tuned ASR proxy
-/// (POST /api/bizvoice/transcribe-indic, authed with the user's JWT). Returns the
-/// raw transcript text, or a user-facing error on failure / cold-start.
-async fn better_bangla_stt(
-    client: &reqwest::Client,
-    opts: &PipelineOpts,
-    audio: &[u8],
-) -> Result<String, String> {
-    let url = format!(
-        "{}/api/bizvoice/transcribe-indic",
-        opts.api_base.trim_end_matches('/')
-    );
-    let part = reqwest::multipart::Part::bytes(audio.to_vec())
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
-    let form = reqwest::multipart::Form::new()
-        .text("language", "bangla")
-        .part("file", part);
+// ── ElevenLabs Scribe (direct, multi-key) ───────────────────────────────────
 
+const EL_API: &str = "https://api.elevenlabs.io/v1";
+
+/// App language label / ISO-639-1 → ElevenLabs `language_code` (ISO-639-3).
+/// Scribe auto-detects, so this is only a hint and an unknown value is dropped.
+pub(crate) fn scribe_lang(lang: &str) -> Option<&'static str> {
+    // Every language in the Settings dropdown. Anything unmapped would fall
+    // back to auto-detect, which for South Asian speech often picks Hindi.
+    Some(match lang.trim().to_lowercase().as_str() {
+        // Banglish is spoken Bangla; gpt_refine romanizes it afterwards.
+        "bangla" | "bengali" | "bn" | "ben" | "banglish" => "ben",
+        "english" | "en" | "eng" => "eng",
+        "hindi" | "hi" | "hin" => "hin",
+        "urdu" | "ur" | "urd" => "urd",
+        "arabic" | "ar" | "ara" => "ara",
+        "spanish" | "es" | "spa" => "spa",
+        "french" | "fr" | "fra" => "fra",
+        "german" | "de" | "deu" => "deu",
+        "italian" | "it" | "ita" => "ita",
+        "portuguese" | "pt" | "por" => "por",
+        "russian" | "ru" | "rus" => "rus",
+        "chinese" | "zh" | "zho" | "cmn" => "cmn",
+        "japanese" | "ja" | "jpn" => "jpn",
+        "korean" | "ko" | "kor" => "kor",
+        "turkish" | "tr" | "tur" => "tur",
+        "dutch" | "nl" | "nld" => "nld",
+        "polish" | "pl" | "pol" => "pol",
+        "vietnamese" | "vi" | "vie" => "vie",
+        _ => return None,
+    })
+}
+
+/// The writing system a dictation language is expected to come back in. Used
+/// to catch the model answering Bangla speech in Devanagari (Hindi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Script {
+    Bengali,
+    Devanagari,
+    Arabic,
+    /// No check (Latin languages mix freely with English, or auto-detect).
+    Any,
+}
+
+impl Script {
+    pub fn of(lang: &str) -> Script {
+        match scribe_lang(lang) {
+            Some("ben") => Script::Bengali,
+            Some("hin") => Script::Devanagari,
+            Some("urd") | Some("ara") => Script::Arabic,
+            _ => Script::Any,
+        }
+    }
+
+    fn contains(self, c: char) -> bool {
+        match self {
+            Script::Bengali => ('\u{0980}'..='\u{09FF}').contains(&c),
+            Script::Devanagari => ('\u{0900}'..='\u{097F}').contains(&c),
+            Script::Arabic => ('\u{0600}'..='\u{06FF}').contains(&c) || ('\u{0750}'..='\u{077F}').contains(&c),
+            Script::Any => true,
+        }
+    }
+
+    /// True unless the text is mostly in a *different* South Asian / Arabic
+    /// script than expected. English (Latin) words are always fine, since
+    /// Bangla dictation is full of them.
+    pub fn accepts(self, text: &str) -> bool {
+        if self == Script::Any {
+            return true;
+        }
+        let others = [Script::Bengali, Script::Devanagari, Script::Arabic];
+        let foreign = text
+            .chars()
+            .filter(|&c| others.iter().any(|&o| o != self && o.contains(c)))
+            .count();
+        let own = text.chars().filter(|&c| self.contains(c)).count();
+        foreign == 0 || own > foreign * 4
+    }
+}
+
+#[cfg(test)]
+mod audio_kind_tests {
+    #[test]
+    fn sniffs() {
+        assert_eq!(super::audio_kind(b"RIFF\0\0\0\0WAVEfmt ").1, "audio/wav");
+        assert_eq!(super::audio_kind(b"\0\0\0\x20ftypM4A ").1, "audio/mp4");
+        assert_eq!(super::audio_kind(b"OggS\0\x02").1, "audio/ogg");
+        assert_eq!(super::audio_kind(b"ID3\x04").1, "audio/mpeg");
+        assert_eq!(super::audio_kind(b"??").1, "audio/wav");
+    }
+}
+
+#[cfg(test)]
+mod script_tests {
+    use super::*;
+
+    #[test]
+    fn bangla_rejects_devanagari_and_keeps_english() {
+        let s = Script::of("Bangla");
+        assert!(!s.accepts("अरे, जी, देखो।"));
+        assert!(s.accepts("আরে যে দেখো, এগুলা fix করা উচিত।"));
+        assert!(s.accepts("Next.js deploy done"));
+        assert!(s.accepts(""));
+    }
+
+    #[test]
+    fn unmapped_and_auto_accept_everything() {
+        assert!(Script::of("auto").accepts("अरे"));
+        assert!(Script::of("Spanish").accepts("hola अरे"));
+        assert_eq!(scribe_lang("Spanish"), Some("spa"));
+        assert_eq!(scribe_lang("auto"), None);
+    }
+}
+
+/// True when ElevenLabs is telling us this account is out of credits rather
+/// than that the key is wrong. It reports both as 400 *or* 401, so the body has
+/// to be inspected — status alone can't tell the two apart.
+fn is_quota_error(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("quota_exceeded") || lower.contains("insufficient")
+}
+
+/// Check one key and report its balance. Powers the per-key "Test" button.
+/// Never returns Err: a rejected key is a result to render, not a failure.
+pub async fn probe_elevenlabs_key(key: &str) -> Value {
+    let resp = http()
+        .get(format!("{EL_API}/user/subscription"))
+        .header("xi-api-key", key)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await;
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return serde_json::json!({ "ok": false, "error": format!("Network error: {e}") }),
+    };
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        let lower = body.to_lowercase();
+
+        if is_quota_error(&body) {
+            return serde_json::json!({ "ok": false, "error": "Out of credits" });
+        }
+
+        // ElevenLabs keys are scope-restricted, and reading the balance needs the
+        // `user_read` scope that a transcription-only key won't have. Crucially
+        // this response PROVES the key authenticated — a wrong key never reaches
+        // the permission check — so the key is fine, the balance just isn't
+        // visible. Reporting it as rejected would be plainly wrong.
+        if lower.contains("missing_permissions") {
+            return serde_json::json!({
+                "ok": true,
+                "restricted": true,
+                "note": "Valid key — credits hidden. Enable the \"User: Read\" permission for this key in the ElevenLabs dashboard to show the balance.",
+            });
+        }
+
+        let msg = if status.as_u16() == 401 {
+            "Key rejected — check it was copied correctly".to_string()
+        } else {
+            let snippet: String = body.chars().take(160).collect();
+            format!("{status}: {snippet}")
+        };
+        return serde_json::json!({ "ok": false, "error": msg });
+    }
+
+    let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    serde_json::json!({
+        "ok": true,
+        "tier": data.get("tier").and_then(|v| v.as_str()).unwrap_or(""),
+        "charsUsed": data.get("character_count").and_then(|v| v.as_u64()),
+        "charsLimit": data.get("character_limit").and_then(|v| v.as_u64()),
+        // Unix seconds when this account's monthly credits refill.
+        "resetAt": data.get("next_character_count_reset_unix").and_then(|v| v.as_u64()),
+    })
+}
+
+/// File name and MIME type for audio bytes, from their magic number. The app's
+/// own recordings are WAV; audio from other callers (the `bizvoice transcribe`
+/// CLI used by Hermes) is often m4a, ogg or mp3, and labelling those as WAV
+/// makes Groq and Gemini reject them.
+pub fn audio_kind(b: &[u8]) -> (&'static str, &'static str) {
+    let at = |i: usize, sig: &[u8]| b.len() >= i + sig.len() && &b[i..i + sig.len()] == sig;
+    if at(0, b"RIFF") && at(8, b"WAVE") {
+        ("audio.wav", "audio/wav")
+    } else if at(4, b"ftyp") {
+        ("audio.m4a", "audio/mp4")
+    } else if at(0, b"OggS") {
+        ("audio.ogg", "audio/ogg")
+    } else if at(0, b"fLaC") {
+        ("audio.flac", "audio/flac")
+    } else if at(0, &[0x1A, 0x45, 0xDF, 0xA3]) {
+        ("audio.webm", "audio/webm")
+    } else if at(0, b"ID3") || (b.len() > 1 && b[0] == 0xFF && b[1] & 0xE0 == 0xE0) {
+        ("audio.mp3", "audio/mpeg")
+    } else {
+        ("audio.wav", "audio/wav")
+    }
+}
+
+const GEMINI_MODEL: &str = "gemini-2.5-flash";
+
+/// Transcribe with Gemini (audio understanding). Used only as a fallback.
+pub async fn gemini_stt(client: &reqwest::Client, opts: &PipelineOpts, audio: &[u8]) -> Result<String, String> {
+    use base64::Engine;
+    let lang = match opts.input_lang.to_lowercase().as_str() {
+        "auto" | "" => "the spoken language".to_string(),
+        "banglish" => "Bangla".to_string(),
+        l => { let mut c = l.chars(); c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default() }
+    };
+    let terms = vocab_terms(&opts.vocabulary, 50, 100);
+    let mut prompt = format!(
+        "Transcribe this audio exactly as spoken. The speaker uses {lang}; write {lang} words in their native script and keep English words that are spoken in English in Latin letters. Drop filler sounds (um, আ). Output only the transcript, no notes, no quotes."
+    );
+    if !terms.is_empty() {
+        prompt += &format!(" These names may appear, spell them like this: {}.", terms.join(", "));
+    }
+    let body = serde_json::json!({
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": audio_kind(audio).1, "data": base64::engine::general_purpose::STANDARD.encode(audio)}},
+            {"text": prompt}
+        ]}],
+        "generationConfig": {"temperature": 0, "thinkingConfig": {"thinkingBudget": 0}}
+    });
     let resp = client
-        .post(&url)
-        .bearer_auth(&opts.auth_token)
-        .multipart(form)
+        .post(format!("https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"))
+        .header("x-goog-api-key", &opts.gemini_key)
+        .json(&body)
         .timeout(Duration::from_secs(60))
         .send()
         .await
-        .map_err(|e| format!("Bangla STT request failed: {e}"))?;
+        .map_err(|e| format!("Could not reach Gemini: {e}"))?;
+    let st = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !st.is_success() {
+        return Err(format!("Gemini {st}: {}", text.chars().take(200).collect::<String>()));
+    }
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let out = v.pointer("/candidates/0/content/parts")
+        .and_then(|p| p.as_array())
+        .map(|a| a.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<String>())
+        .unwrap_or_default();
+    Ok(out.trim().to_string())
+}
 
-    let status = resp.status();
-    if !status.is_success() {
-        // 503 = HF model cold-start; guide the user to retry rather than dump the body.
-        if status.as_u16() == 503 {
-            return Err("Bangla model is warming up — please try again in a few seconds.".into());
-        }
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(200).collect();
-        return Err(format!("Bangla STT failed ({status}): {snippet}"));
+/// Scribe batch model. v2 is the current model: better accuracy and the only
+/// one that takes `keyterms`.
+const SCRIBE_MODEL: &str = "scribe_v2";
+
+/// One Scribe attempt with a single key.
+async fn scribe_attempt(
+    client: &reqwest::Client,
+    key: &str,
+    audio: &[u8],
+    // 'static because reqwest's multipart text parts must own or outlive the
+    // request; every value comes from scribe_lang's fixed set of literals.
+    lang: Option<&'static str>,
+    keyterms: &[String],
+    no_verbatim: bool,
+) -> Result<String, (String, crate::keys::Failure)> {
+    use crate::keys::Failure;
+    let (fname, mime) = audio_kind(audio);
+    let part = reqwest::multipart::Part::bytes(audio.to_vec())
+        .file_name(fname)
+        .mime_str(mime)
+        .map_err(|e| (e.to_string(), Failure::Fatal))?;
+    let mut form = reqwest::multipart::Form::new()
+        .text("model_id", SCRIBE_MODEL)
+        // Scribe otherwise annotates non-speech sounds inline, so a cough or a
+        // laugh gets typed into the user's document as "(laughs)". Dictation
+        // wants the words only.
+        .text("tag_audio_events", "false")
+        .part("file", part);
+    if let Some(code) = lang {
+        form = form.text("language_code", code);
+    }
+    // Names and jargon from the user's vocabulary. Keyterms cost extra per
+    // request, so they are only sent when the user has set some.
+    for t in keyterms {
+        form = form.text("keyterms", t.clone());
+    }
+    if no_verbatim {
+        form = form.text("no_verbatim", "true");
     }
 
-    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let resp = client
+        .post(format!("{EL_API}/speech-to-text"))
+        .header("xi-api-key", key)
+        .multipart(form)
+        // A dictation clip transcribes in 1-3s. 25s is a hung request, and
+        // the next key (or the fallback) is a better bet than waiting longer.
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| (format!("Scribe request failed: {e}"), Failure::Transient))?;
+
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        let kind = crate::keys::classify_http(status.as_u16(), &body);
+        // A key created without the speech_to_text scope authenticates fine and
+        // then fails here, which reads as a baffling 401 unless we say so.
+        let msg = if body.to_lowercase().contains("missing_permissions") {
+            "key lacks the \"Speech to Text\" permission".to_string()
+        } else {
+            let snippet: String = body.chars().take(200).collect();
+            format!("Scribe failed ({status}): {snippet}")
+        };
+        return Err((msg, kind));
+    }
+
+    let data: Value = serde_json::from_str(&body).map_err(|e| (e.to_string(), Failure::Transient))?;
+    // Quality signal for diagnostics: words Scribe itself was unsure about.
+    if let Some(words) = data.get("words").and_then(|w| w.as_array()) {
+        let mut n = 0usize;
+        let mut low = Vec::new();
+        for w in words {
+            if w.get("type").and_then(|t| t.as_str()) != Some("word") {
+                continue;
+            }
+            n += 1;
+            let lp = w.get("logprob").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            if lp < crate::diag::LOW_CONF_LOGPROB {
+                let t = w.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                low.push(serde_json::json!({"w": t, "p": ((lp.exp()) * 100.0).round() / 100.0}));
+            }
+        }
+        crate::diag::note("word_count_stt", serde_json::json!(n));
+        crate::diag::note("low_confidence_count", serde_json::json!(low.len()));
+        for l in low.into_iter().take(20) {
+            crate::diag::push("low_confidence", l);
+        }
+    }
+    if let Some(lc) = data.get("language_code").and_then(|v| v.as_str()) {
+        crate::diag::note("detected_lang", serde_json::json!(lc));
+    }
     Ok(data
-        .get("transcript")
+        .get("text")
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string())
 }
 
-/// Transcribe via ElevenLabs Scribe through the BizGrowHub proxy
-/// (POST /api/bizvoice/transcribe-scribe, authed with the user's JWT). Best
-/// Bangla accuracy; the language hint comes from the app's input_lang.
-async fn scribe_stt(
+/// Transcribe via ElevenLabs Scribe using the user's own keys. Starts from the
+/// key that worked last, skips keys known to be spent, and retries the same
+/// audio on the next key, so a drained account costs a little latency once
+/// instead of a failed dictation every time.
+pub async fn scribe_stt(
     client: &reqwest::Client,
     opts: &PipelineOpts,
     audio: &[u8],
 ) -> Result<String, String> {
-    let url = format!(
-        "{}/api/bizvoice/transcribe-scribe",
-        opts.api_base.trim_end_matches('/')
-    );
-    let part = reqwest::multipart::Part::bytes(audio.to_vec())
-        .file_name("audio.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| e.to_string())?;
-    let form = reqwest::multipart::Form::new()
-        .text("language", opts.input_lang.to_lowercase())
-        .part("file", part);
+    use crate::keys;
+    let lang = scribe_lang(&opts.input_lang);
+    let terms = vocab_terms(&opts.vocabulary, 50, 100);
+    let mut worst: Option<keys::Failure> = None;
+    let mut last = "no ElevenLabs key configured".to_string();
 
-    let resp = client
-        .post(&url)
-        .bearer_auth(&opts.auth_token)
-        .multipart(form)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(|e| format!("Scribe STT request failed: {e}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(200).collect();
-        return Err(format!("Scribe STT failed ({status}): {snippet}"));
+    for (label, key) in keys::order(&opts.elevenlabs_keys) {
+        let t0 = std::time::Instant::now();
+        let res = scribe_attempt(client, key, audio, lang, &terms, opts.no_verbatim).await;
+        crate::diag::push("attempts", serde_json::json!({
+            "provider": "elevenlabs", "key": label, "ms": t0.elapsed().as_millis() as u64,
+            "ok": res.is_ok(), "failure": res.as_ref().err().map(|(_, k)| format!("{k:?}")),
+        }));
+        match res {
+            Ok(text) => {
+                keys::mark_good(label);
+                keys::record_usage(label, None, "");
+                crate::diag::note("stt_ms", serde_json::json!(t0.elapsed().as_millis() as u64));
+                return Ok(text);
+            }
+            Err((err, kind)) => {
+                applog!("[stt] scribe key {label:?} failed ({kind:?}): {err}");
+                keys::mark_bad(label, kind);
+                keys::record_usage(label, Some(kind), &err);
+                worst = Some(keys::worst(worst, kind));
+                last = format!("{label}: {err}");
+                if !kind.try_next_key() {
+                    return Err(err);
+                }
+            }
+        }
     }
 
-    let data: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(data
-        .get("transcript")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string())
+    Err(match worst {
+        Some(keys::Failure::Quota) => {
+            let labels: Vec<&str> = opts.elevenlabs_keys.iter().map(|(l, _)| l.as_str()).collect();
+            keys::explain(keys::Failure::Quota, &last) + &keys::next_reset_note(&labels)
+        }
+        Some(f) => keys::explain(f, &last),
+        None => last,
+    })
 }
 
 /// GPT format/refine step (OpenAI-compatible chat/completions) using the active
@@ -352,7 +725,7 @@ pub async fn gpt_refine(opts: &PipelineOpts, raw: String) -> String {
     }
     models.dedup();
 
-    let client = reqwest::Client::new();
+    let client = http();
     for model in &models {
         let body = serde_json::json!({
             "model": model,
@@ -371,7 +744,7 @@ pub async fn gpt_refine(opts: &PipelineOpts, raw: String) -> String {
             req = req.header(k.as_str(), v.as_str());
         }
         #[cfg(debug_assertions)]
-        eprintln!("[refine] try provider={} model={model}", opts.gpt_provider);
+        applog!("[refine] try provider={} model={model}", opts.gpt_provider);
         match req.send().await {
             Ok(r) if r.status().is_success() => {
                 let v = r.json::<Value>().await.unwrap_or(Value::Null);
@@ -384,7 +757,7 @@ pub async fn gpt_refine(opts: &PipelineOpts, raw: String) -> String {
                 let clean = sanitize_refined(&out);
                 if !clean.is_empty() {
                     #[cfg(debug_assertions)]
-                    eprintln!("[refine] out={clean:?}");
+                    applog!("[refine] out={clean:?}");
                     return clean;
                 }
             }
@@ -394,7 +767,7 @@ pub async fn gpt_refine(opts: &PipelineOpts, raw: String) -> String {
                 {
                     let st = _r.status();
                     let body = _r.text().await.unwrap_or_default();
-                    eprintln!(
+                    applog!(
                         "[refine] model={model} HTTP {st} — trying next. body: {}",
                         body.chars().take(200).collect::<String>()
                     );
@@ -403,7 +776,7 @@ pub async fn gpt_refine(opts: &PipelineOpts, raw: String) -> String {
             // Network/transport error — log and try the next model.
             Err(_e) => {
                 #[cfg(debug_assertions)]
-                eprintln!("[refine] model={model} request failed — trying next: {_e}");
+                applog!("[refine] model={model} request failed — trying next: {_e}");
             }
         }
     }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react';
 import Lenis from 'lenis';
 import ReactSelect, { type StylesConfig } from 'react-select';
 
-type Tab = 'overview' | 'history' | 'dictionary' | 'instructions' | 'general' | 'shortcuts' | 'languages' | 'audio' | 'appearance' | 'about';
+type Tab = 'overview' | 'history' | 'dictionary' | 'instructions' | 'general' | 'shortcuts' | 'languages' | 'audio' | 'appearance' | 'diagnostics' | 'about';
 type Lang = string;
 type DictEntry = { from: string; to: string; category?: string; ts?: number };
 type HistEntry = { text: string; ts: number; words: number; durationMs: number };
@@ -47,6 +47,7 @@ const NAV: { id: Tab; label: string; icon: JSX.Element }[] = [
   { id: 'languages',  label: 'Languages',  icon: ic(<><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></>) },
   { id: 'audio',      label: 'Audio',      icon: ic(<><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/></>) },
   { id: 'appearance', label: 'Appearance', icon: ic(<><circle cx="13.5" cy="6.5" r=".5"/><circle cx="17.5" cy="10.5" r=".5"/><circle cx="8.5" cy="7.5" r=".5"/><circle cx="6.5" cy="12.5" r=".5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></>) },
+  { id: 'diagnostics', label: 'Diagnostics', icon: ic(<><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></>) },
   { id: 'about',      label: 'About',      icon: ic(<><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></>) },
 ];
 
@@ -109,6 +110,8 @@ export function Settings() {
   const [hasKey, setHasKey] = useState(false);
   const [groqKey, setGroqKey] = useState('');
   const [hasGroqKey, setHasGroqKey] = useState(false);
+  const [geminiKey, setGeminiKey] = useState('');
+  const [hasGeminiKey, setHasGeminiKey] = useState(false);
   const [hotkey, setHotkey] = useState('CommandOrControl+Shift+Space');
   const [pttHotkey, setPttHotkey] = useState('CommandOrControl+Space');
   const [inputLang, setInputLang] = useState<Lang>('auto');
@@ -138,8 +141,11 @@ export function Settings() {
   const [customBaseUrl, setCustomBaseUrl] = useState('');
   const [customChatModel, setCustomChatModel] = useState('');
   const [customHeaders, setCustomHeaders] = useState('');
-  const [useBetterBangla, setUseBetterBangla] = useState(false);
   const [useScribe, setUseScribe] = useState(false);
+  const [elKeys, setElKeys] = useState<ElKey[]>([]);
+  const [liveTranscript, setLiveTranscript] = useState(false);
+  const [sttFallback, setSttFallback] = useState(true);
+  const [noVerbatim, setNoVerbatim] = useState(true);
   const [skipGpt, setSkipGpt] = useState(true); // AI Formatting off by default
   const [muteWhileRecording, setMuteWhileRecording] = useState(false);
   const [dictionary, setDictionary] = useState<DictEntry[]>([]);
@@ -156,7 +162,6 @@ export function Settings() {
   const [newTerm, setNewTerm] = useState({ from: '', to: '', category: '' });
   const [editingDict, setEditingDict] = useState<number | null>(null);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
-  const [auth, setAuth] = useState<{ loggedIn: boolean; active: boolean; email: string; offline?: boolean }>({ loggedIn: false, active: false, email: '' });
   const [upd, setUpd] = useState<{ current: string; latest: { version: string; notes?: string[]; releasedAt?: string } | null; updateAvailable: boolean; downloaded: boolean } | null>(null);
   const [checking, setChecking] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -176,13 +181,6 @@ export function Settings() {
     const loop = (time: number) => { lenis.raf(time); raf = requestAnimationFrame(loop); };
     raf = requestAnimationFrame(loop);
     return () => { cancelAnimationFrame(raf); lenis.destroy(); };
-  }, []);
-
-  // Logged-in user shown in the sidebar footer
-  useEffect(() => {
-    window.api.authStatus().then(setAuth).catch(() => {});
-    const off = window.api.onAuthChange((d) => setAuth((p) => ({ ...p, ...d })));
-    return off;
   }, []);
 
   // App version + live update check (About tab).
@@ -223,8 +221,11 @@ export function Settings() {
       if (s.hasOpenrouterKey) setOpenrouterKey('••••••••••••••••••••');
       setHasCustomKey(!!s.hasCustomKey);
       if (s.hasCustomKey) setCustomKey('••••••••••••••••••••');
-      setUseBetterBangla(s.useBetterBangla ?? false);
       setUseScribe(s.useScribe ?? false);
+      setElKeys(readElKeys(s));
+      setLiveTranscript(s.liveTranscript ?? false);
+      setSttFallback(s.sttFallback ?? true);
+      setNoVerbatim(s.noVerbatim ?? true);
       setSkipGpt(s.skipGpt ?? true);
       setMuteWhileRecording(s.muteWhileRecording ?? false);
       setDictionary(s.dictionary || []);
@@ -232,6 +233,8 @@ export function Settings() {
       setWidgetStyle(s.widgetStyle || 'logoText');
       setInstructions(s.instructions || '');
       setHasGroqKey(!!s.hasGroqKey);
+      setHasGeminiKey(!!s.hasGeminiKey);
+      if (s.hasGeminiKey) setGeminiKey('••••••••••••••••••••');
       if (s.hasGroqKey) setGroqKey('••••••••••••••••••••');
       setHasKey(s.hasKey);
       if (s.hasKey) setApiKey('••••••••••••••••••••');
@@ -282,7 +285,10 @@ export function Settings() {
       // Determine active mic (the default the browser actually uses)
       const def = devices.find((d) => d.kind === 'audioinput' && d.deviceId === 'default');
       setActiveMicLabel(def?.label?.replace(/^Default - /, '') || list[0]?.label || 'System default');
-    } catch {}
+    } catch (e: any) {
+      // Was silent, so a blocked mic looked like "no microphones".
+      void window.api.logError?.(`Settings mic list: ${e?.name || ''} ${e?.message || e}`);
+    }
   }
 
   async function loadWhisperModels(currentModel?: string) {
@@ -332,12 +338,114 @@ export function Settings() {
     setTimeout(() => setToast(null), 2000);
   }
 
+  // ── ElevenLabs keys (repeater) ─────────────────────────────────────────────
+  // Rust owns the ciphertext; rows here carry only a masked `hint`, plus a
+  // transient `draft` while the user is typing a new key. Because the settings
+  // store replaces arrays wholesale, every mutation persists the FULL list.
+
+  /**
+   * Persist the whole list (the store replaces arrays wholesale).
+   *
+   * `commitId` is the ONLY row allowed to send a plaintext `key`. Every other
+   * row sends just its id, which tells Rust to keep the ciphertext it already
+   * has. Without that restriction, saving or removing one row would also commit
+   * whatever half-typed text another row happened to be holding, silently
+   * overwriting a working key with an unusable fragment.
+   */
+  function persistElKeys(next: ElKey[], msg: string, commitId?: string) {
+    setElKeys(next);
+    const payload = next.map(({ id, draft }) =>
+      id === commitId && draft && !draft.startsWith('•')
+        ? { id, key: draft.trim() }
+        : { id },
+    );
+    save({ elevenlabsKeys: payload }, msg);
+  }
+
+  function addElKey() {
+    // Date.now() is unique enough here: rows are only ever added by a human click.
+    const id = `el_${Date.now()}`;
+    setElKeys((prev) => [...prev, { id, hint: '', draft: '' }]);
+  }
+
+  function updateElKey(id: string, patch: Partial<ElKey>) {
+    setElKeys((prev) => prev.map((r) => (r.id === id ? { ...r, ...patch } : r)));
+  }
+
+  async function saveElKey(id: string, raw: string) {
+    const t = raw.trim();
+    if (!t || t.startsWith('•')) { flash('err', 'Please enter a key'); return; }
+    const next = elKeys.map((r) =>
+      r.id === id ? { ...r, draft: t, status: undefined, error: undefined, note: undefined } : r,
+    );
+    persistElKeys(next, 'ElevenLabs key saved', id);
+
+    // Reload so the row picks up the masked hint Rust generated and drops its
+    // draft — but carry over each row's probe result, which the reload doesn't
+    // include and which no effect would otherwise restore (the id set is
+    // unchanged, so the auto-probe below won't re-fire).
+    const s: any = await window.api.getSettings();
+    setElKeys((prev) =>
+      readElKeys(s).map((row) => {
+        const before = prev.find((p) => p.id === row.id);
+        // The saved row's old reading belongs to the key it just replaced.
+        if (!before || row.id === id) return row;
+        const { id: _id, hint: _hint, draft: _draft, ...probe } = before;
+        return { ...row, ...probe };
+      }),
+    );
+    void testElKey(id);
+  }
+
+  function removeElKey(id: string) {
+    persistElKeys(elKeys.filter((r) => r.id !== id), 'Key removed');
+  }
+
+  async function testElKey(id: string) {
+    updateElKey(id, { testing: true, status: undefined, error: undefined });
+    try {
+      const res = await window.api.testElevenLabsKey(id);
+      updateElKey(id, {
+        testing: false,
+        status: res.ok ? 'ok' : 'fail',
+        spent: !!res.spent,
+        error: res.ok ? undefined : res.error,
+        note: res.note,
+        tier: res.tier,
+        charsUsed: res.charsUsed ?? undefined,
+        charsLimit: res.charsLimit ?? undefined,
+        resetAt: res.resetAt ?? undefined,
+      });
+    } catch (err: any) {
+      updateElKey(id, { testing: false, status: 'fail', error: err?.message ?? 'Test failed' });
+    }
+  }
+
+  // Probe every saved key once its row exists, so each shows a credit ring
+  // without the user clicking Test on all of them. Keyed on the id list, not
+  // elKeys, so the state each probe writes back doesn't re-trigger this.
+  const elIdsKey = elKeys.map((r) => r.id).join(',');
+  useEffect(() => {
+    if (!useScribe) return;
+    for (const r of elKeys) {
+      if (r.hint && !r.status && !r.testing) void testElKey(r.id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [elIdsKey, useScribe]);
+
   async function saveApiKey() {
     const t = apiKey.trim();
     if (!t || t.startsWith('•')) { flash('err', 'Please enter a key'); return; }
     await save({ openaiKey: t }, 'API key saved');
     setHasKey(true); setApiKey('••••••••••••••••••••');
   }
+  async function saveGeminiKey() {
+    const t = geminiKey.trim();
+    if (!t || t.startsWith('•')) return;
+    await save({ geminiKey: t } as any, 'Gemini key saved');
+    setHasGeminiKey(true); setGeminiKey('••••••••••••••••••••');
+  }
+
   async function saveGroqKey() {
     const t = groqKey.trim();
     if (!t || t.startsWith('•')) { flash('err', 'Please enter a key'); return; }
@@ -421,10 +529,8 @@ export function Settings() {
 
   // "Active pipeline" status — mirrors the Rust STT-selection priority so the
   // user can always see which model will actually run for the current settings.
-  const langIsBangla = /^(bangla|banglish|bn)$/i.test(inputLang);
   const activeStt =
     useScribe ? 'ElevenLabs Scribe (premium)'
-    : (useBetterBangla && langIsBangla) ? 'Improved Bangla (BanglaASR)'
     : useLocalWhisper ? `Local Whisper (${localModel})`
     : sttProvider === 'groq' ? 'Groq · whisper-large-v3'
     : `OpenAI · ${sttModel}`;
@@ -449,33 +555,6 @@ export function Settings() {
             ))}
           </div>
 
-          {/* Logged-in user */}
-          <div className="border-t border-white/5 p-2.5">
-            {auth.loggedIn ? (
-              <div className="flex items-center gap-2.5 px-1">
-                <div className="w-8 h-8 rounded-full bg-blue-600/30 text-blue-300 flex items-center justify-center text-xs font-bold uppercase shrink-0">
-                  {auth.email ? auth.email[0] : '?'}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium text-white truncate" title={auth.email}>{auth.email || 'Signed in'}</div>
-                  <div className="flex items-center gap-1 text-[10px] text-white/40">
-                    <span className={`w-1.5 h-1.5 rounded-full ${auth.offline ? 'bg-amber-500' : auth.active ? 'bg-green-500' : 'bg-white/30'}`} />
-                    {auth.offline ? 'Offline' : auth.active ? 'Active' : 'Inactive'}
-                  </div>
-                </div>
-                <button onClick={() => window.api.logout()} title="Log out"
-                  className="text-white/40 hover:text-red-400 p-1 rounded hover:bg-white/5 transition-colors shrink-0">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-                </button>
-              </div>
-            ) : (
-              <button onClick={() => window.api.startBrowserLogin()}
-                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-md text-xs font-semibold bg-blue-600 hover:bg-blue-500 text-white transition-colors">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/></svg>
-                Sign in
-              </button>
-            )}
-          </div>
         </div>
 
         {/* Content */}
@@ -595,6 +674,143 @@ export function Settings() {
                   whatever OpenAI/Groq key is set for the Whisper step. */}
               {!useLocalWhisper && (
                 <>
+                  {/* Premium STT — the user's own ElevenLabs account(s). Sits above
+                      the provider picker because when it's on it overrides that
+                      choice for transcription entirely. Multiple keys are tried in
+                      order, so one account running dry doesn't stop dictation. */}
+                  <Card>
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <Label>ElevenLabs Scribe (Premium)</Label>
+                        <HelpText>
+                          The most accurate model, especially for Bangla. Uses your own ElevenLabs account — create one at elevenlabs.io, then paste an API key below. Add several and BizVoice moves to the next when one runs out of credits.
+                        </HelpText>
+                      </div>
+                      <Toggle
+                        on={useScribe}
+                        onClick={() => {
+                          const v = !useScribe;
+                          setUseScribe(v);
+                          save({ useScribe: v }, v ? 'Premium (Scribe) enabled' : 'Scribe off');
+                        }}
+                      />
+                    </div>
+
+                    {useScribe && (
+                      <div className="mt-3 space-y-2">
+                        {elKeys.length === 0 && (
+                          <div className="text-[11px] text-amber-400/80">
+                            No key yet — premium transcription can't run until you add one.
+                          </div>
+                        )}
+
+                        {(() => {
+                          const known = elKeys.filter((r) => r.charsLimit != null && r.charsUsed != null);
+                          if (known.length === 0) return null;
+                          const left = known.reduce((a, r) => a + Math.max(0, r.charsLimit! - r.charsUsed!), 0);
+                          const now = Date.now() / 1000;
+                          const next = elKeys.map((r) => r.resetAt).filter((t): t is number => !!t && t > now).sort((a, b) => a - b)[0];
+                          return (
+                            <div className="flex items-center justify-between rounded-md border border-white/10 bg-white/[0.03] px-3 py-2 text-[12px]">
+                              <span className={left < 500 ? 'text-amber-300/90' : 'text-white/85'}>
+                                <span className="font-semibold">{nfmt.format(left)}</span> credits left across {known.length} key{known.length === 1 ? '' : 's'}
+                              </span>
+                              {next && <span className="text-white/50">next reset {fmtReset(next)}</span>}
+                            </div>
+                          );
+                        })()}
+
+                        {elKeys.some((r) => r.spent) && (
+                          <div className="flex items-center justify-between gap-2 rounded-md border border-amber-400/20 bg-amber-400/[0.05] px-3 py-2 text-[11px] text-amber-300/90">
+                            <span>{elKeys.filter((r) => r.spent).length} key(s) are out of credits. BizVoice skips them, but they slow each dictation down.</span>
+                            <button
+                              className="shrink-0 px-2 py-1 rounded border border-amber-400/30 hover:border-amber-400/60"
+                              onClick={() => persistElKeys(elKeys.filter((r) => !r.spent), 'Removed spent keys')}
+                            >Remove spent keys</button>
+                          </div>
+                        )}
+
+                        {elKeys.map((row, i) => (
+                          <ElKeyRow
+                            key={row.id}
+                            row={row}
+                            index={i}
+                            onChange={(patch) => updateElKey(row.id, patch)}
+                            onSave={(raw) => saveElKey(row.id, raw)}
+                            onRemove={() => removeElKey(row.id)}
+                            onTest={() => testElKey(row.id)}
+                          />
+                        ))}
+
+                        <div className="flex items-center justify-between pt-1">
+                          <div className="pr-3">
+                            <Label>Live preview</Label>
+                            <HelpText>
+                              Shows words in the mic bar as you speak. The pasted text still comes from a full transcription of the whole recording after you stop (more accurate), so this uses about twice the credits. Off is cheaper and just as accurate.
+                            </HelpText>
+                          </div>
+                          <Toggle
+                            on={liveTranscript}
+                            onClick={() => {
+                              const v = !liveTranscript;
+                              setLiveTranscript(v);
+                              save({ liveTranscript: v }, v ? 'Live preview on' : 'Live preview off');
+                            }}
+                          />
+                        </div>
+
+                        <div className="pt-1">
+                          <HelpText>
+                            Backup when every ElevenLabs key is out of credits. Gemini writes Bangla well; Groq Whisper is the last resort. Free key: aistudio.google.com/apikey
+                          </HelpText>
+                          <KeyCard label="Gemini API Key (backup)" has={hasGeminiKey} val={geminiKey} setVal={setGeminiKey} onSave={saveGeminiKey} prefix="AIza"
+                            onChange={() => setGeminiKey('')} onRemove={() => { save({ geminiKey: '' } as any, 'Key removed'); setHasGeminiKey(false); setGeminiKey(''); }} />
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
+                          <div className="pr-3">
+                            <Label>Remove fillers</Label>
+                            <HelpText>
+                              Drops "আ", "um", "আরকি" and false starts from the transcript.
+                            </HelpText>
+                          </div>
+                          <Toggle
+                            on={noVerbatim}
+                            onClick={() => {
+                              const v = !noVerbatim;
+                              setNoVerbatim(v);
+                              save({ noVerbatim: v }, v ? 'Fillers removed' : 'Fillers kept');
+                            }}
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
+                          <div className="pr-3">
+                            <Label>Fall back to Groq</Label>
+                            <HelpText>
+                              If every ElevenLabs key fails (credits gone, rate limit, blocked), the same recording is transcribed with Groq Whisper instead of being lost. Needs a Groq key under Transcription. Bangla accuracy is lower than Scribe.
+                            </HelpText>
+                          </div>
+                          <Toggle
+                            on={sttFallback}
+                            onClick={() => {
+                              const v = !sttFallback;
+                              setSttFallback(v);
+                              save({ sttFallback: v }, v ? 'Groq fallback on' : 'Groq fallback off');
+                            }}
+                          />
+                        </div>
+
+                        <button
+                          onClick={addElKey}
+                          className="w-full px-2 py-2 rounded-md text-[12px] font-semibold border border-dashed border-white/15 text-white/60 hover:text-white hover:border-white/30 transition-colors"
+                        >
+                          + Add another key
+                        </button>
+                      </div>
+                    )}
+                  </Card>
+
                   <Card>
                     <Label>Provider</Label>
                     <HelpText>One provider powers transcription, AI formatting, and refine. OpenRouter & Custom are chat-only — STT falls back to your OpenAI or Groq key.</HelpText>
@@ -853,39 +1069,6 @@ export function Settings() {
                 <textarea value={vocabulary} onChange={(e) => setVocabulary(e.target.value)} onBlur={() => save({ vocabulary }, 'Vocabulary saved')} rows={2} placeholder="React, Next.js, Supabase, Prisma" className={inputCls + ' font-mono text-[11px] resize-none'} />
               </Card>
 
-              {/* Better Bangla — routes Bangla audio through a server-side
-                  ASR model on BizGrowHub. No additional account or token
-                  needed; works with the same login users already have. */}
-              <Card>
-                <div className="flex items-center justify-between">
-                  <div>
-                    <Label>Improved Bangla transcription</Label>
-                    <HelpText>
-                      Routes Bangla audio through a Bangla-tuned ASR model on the BizGrowHub backend. No extra token needed — works with your existing login. Far more accurate than default Whisper for Bangla.
-                    </HelpText>
-                  </div>
-                  <Toggle on={useBetterBangla} onClick={() => { const v = !useBetterBangla; setUseBetterBangla(v); save({ useBetterBangla: v }, v ? 'Improved Bangla enabled' : 'Default Bangla'); }} />
-                </div>
-                {useBetterBangla && (
-                  <div className="text-[11px] text-white/40 mt-2">
-                    Bangla dictation will route to the BizGrowHub Bangla model. Other languages keep using your selected provider above. First request may take 10–30s (cold start); subsequent ones are fast.
-                  </div>
-                )}
-              </Card>
-
-              {/* Premium STT — ElevenLabs Scribe via the BizGrowHub proxy.
-                  Best accuracy (incl. Bangla); same login, no extra key. */}
-              <Card>
-                <div className="flex items-center justify-between">
-                  <div>
-                    <Label>Premium transcription (Scribe)</Label>
-                    <HelpText>
-                      Routes audio through ElevenLabs Scribe on the BizGrowHub backend — the most accurate model, especially for Bangla. No extra token; works with your login. Overrides the options above when on.
-                    </HelpText>
-                  </div>
-                  <Toggle on={useScribe} onClick={() => { const v = !useScribe; setUseScribe(v); save({ useScribe: v }, v ? 'Premium (Scribe) enabled' : 'Scribe off'); }} />
-                </div>
-              </Card>
             </Section>
           )}
 
@@ -1158,6 +1341,8 @@ export function Settings() {
           )}
 
           {/* ── ABOUT ── */}
+          {tab === 'diagnostics' && <><HermesCard flash={flash} /><DiagnosticsTab save={save} flash={flash} /></>}
+
           {tab === 'about' && (
             <Section title="" description="">
               <Card>
@@ -1313,6 +1498,155 @@ function Select({ value, onChange, options, placeholder, isSearchable = false }:
   );
 }
 
+/**
+ * Diagnostics: fix the last dictation (teaches which words get mis-heard),
+ * vocabulary suggestions from repeated fixes, export for an AI agent, and an
+ * optional AI review of recent events.
+ */
+/**
+ * Copy-paste setup for Hermes Agent's voice transcription: Hermes runs
+ * `bizvoice transcribe` as an STT command provider, so voice messages there
+ * use these ElevenLabs keys, rotation, fallback and language.
+ */
+function HermesCard({ flash }: { flash: (k: 'ok' | 'err', m: string) => void }) {
+  const [exe, setExe] = useState('');
+  useEffect(() => { window.api.cliPath?.().then(setExe).catch(() => {}); }, []);
+  if (!exe) return null;
+  const q = (p: string) => (/[\s'"]/.test(p) ? `"${p}"` : p);
+  const cmd = `${q(exe)} transcribe {input_path} --out {output_path}`;
+  const lines = [
+    `hermes config set stt.providers.bizvoice.type command`,
+    `hermes config set stt.providers.bizvoice.command '${cmd}'`,
+    `hermes config set stt.providers.bizvoice.format txt`,
+    `hermes config set stt.providers.bizvoice.timeout 180`,
+    `hermes config set stt.provider bizvoice`,
+  ].join('\n');
+  return (
+    <Section title="Use in Hermes" description="Let Hermes Agent transcribe your voice with BizVoice: same keys, key rotation, backup providers and language as your dictation.">
+      <Card>
+        <HelpText>Run these lines once in Terminal, then restart Hermes. BizVoice does not need to be open.</HelpText>
+        <pre className="mt-2 whitespace-pre-wrap break-all text-[11px] leading-relaxed text-white/85 bg-white/[0.03] rounded-md p-3 border border-white/10 select-text">{lines}</pre>
+        <button
+          className="mt-2 px-3 py-1.5 rounded-md text-[12px] font-semibold border border-white/15 text-white/80 hover:text-white hover:border-white/30"
+          onClick={async () => { await navigator.clipboard.writeText(lines); flash('ok', 'Copied Hermes setup'); }}
+        >Copy</button>
+      </Card>
+    </Section>
+  );
+}
+
+function DiagnosticsTab({ save, flash }: { save: (p: any, m?: string) => Promise<void>; flash: (k: 'ok' | 'err', m: string) => void }) {
+  const [original, setOriginal] = useState('');
+  const [fixed, setFixed] = useState('');
+  const [subs, setSubs] = useState<[string, string][] | null>(null);
+  const [sugg, setSugg] = useState<import('../lib/tauriApi').Suggestion[]>([]);
+  const [logText, setLogText] = useState(false);
+  const [busy, setBusy] = useState('');
+  const [report, setReport] = useState('');
+
+  useEffect(() => {
+    window.api.lastDictationText().then((t) => { setOriginal(t); setFixed(t); });
+    window.api.correctionSuggestions().then(setSugg);
+    window.api.getSettings().then((s: any) => setLogText(!!s.diagLogText));
+  }, []);
+
+  async function submit() {
+    if (!original.trim() || fixed.trim() === original.trim()) return;
+    const r = await window.api.submitCorrection(original, fixed);
+    setSubs(r.substitutions);
+    setSugg(r.suggestions);
+    setOriginal(fixed);
+    flash('ok', r.substitutions.length ? `Learned ${r.substitutions.length} fix(es)` : 'Saved');
+  }
+
+  async function accept(s: import('../lib/tauriApi').Suggestion) {
+    const cur: any = await window.api.getSettings();
+    const dict = Array.isArray(cur.dictionary) ? cur.dictionary : [];
+    const vocab: string = cur.vocabulary || '';
+    const hasTerm = vocab.split(/[,;\n]/).some((t) => t.trim().toLowerCase() === s.to.toLowerCase());
+    await save({
+      dictionary: dict.some((d: any) => d.from === s.from) ? dict : [...dict, { from: s.from, to: s.to, category: 'learned' }],
+      vocabulary: hasTerm ? vocab : (vocab.trim() ? `${vocab.trim()}, ${s.to}` : s.to),
+    }, `Added: ${s.from} → ${s.to}`);
+    await window.api.dismissSuggestion(s.key);
+    setSugg((x) => x.filter((y) => y.key !== s.key));
+  }
+
+  async function dismiss(s: import('../lib/tauriApi').Suggestion) {
+    await window.api.dismissSuggestion(s.key);
+    setSugg((x) => x.filter((y) => y.key !== s.key));
+  }
+
+  const btn = 'px-3 py-1.5 rounded-md text-[12px] font-semibold border border-white/15 text-white/80 hover:text-white hover:border-white/30 disabled:opacity-40';
+
+  return (
+    <Section title="Diagnostics" description="Help BizVoice learn your mistakes, and export what went wrong for an AI agent to read.">
+      <Card>
+        <Label>Fix last dictation</Label>
+        <HelpText>Correct the words that came out wrong. BizVoice records which words it mis-heard; a fix seen twice becomes a suggestion below.</HelpText>
+        {original ? (
+          <>
+            <textarea value={fixed} onChange={(e) => setFixed(e.target.value)} rows={4}
+              className="mt-2 w-full rounded-md bg-white/[0.04] border border-white/10 px-3 py-2 text-[13px] text-white/90 outline-none focus:border-white/25" />
+            <div className="mt-2 flex items-center gap-2">
+              <button className={btn} disabled={fixed.trim() === original.trim()} onClick={submit}>Save correction</button>
+              {subs && <span className="text-[11px] text-white/50">{subs.length ? subs.map(([a, b]) => `${a} → ${b}`).join(', ') : 'No word swaps found'}</span>}
+            </div>
+          </>
+        ) : <HelpText>No dictation yet in this session.</HelpText>}
+      </Card>
+
+      {sugg.length > 0 && (
+        <Card>
+          <Label>Suggested vocabulary</Label>
+          <HelpText>You fixed these more than once. Adding one puts it in the Dictionary (auto-replace) and sends the right word to the speech model as a key term.</HelpText>
+          <div className="mt-2 space-y-1.5">
+            {sugg.map((s) => (
+              <div key={s.key} className="flex items-center justify-between gap-2 text-[12px] text-white/80">
+                <span><span className="text-red-300/80">{s.from}</span> → <span className="text-green-300/90">{s.to}</span> <span className="text-white/40">({s.count}x)</span></span>
+                <span className="flex gap-1.5">
+                  <button className={btn} onClick={() => accept(s)}>Add</button>
+                  <button className={btn} onClick={() => dismiss(s)}>Ignore</button>
+                </span>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
+
+      <Card>
+        <div className="flex items-center justify-between">
+          <div className="pr-3">
+            <Label>Log dictated text</Label>
+            <HelpText>Off: the diagnostics log keeps only timings, errors and settings. On: it also keeps the text, which makes mis-hearings easier to find. Stays on this PC.</HelpText>
+          </div>
+          <Toggle on={logText} onClick={() => { const v = !logText; setLogText(v); save({ diagLogText: v }, v ? 'Text will be logged' : 'Text not logged'); }} />
+        </div>
+      </Card>
+
+      <Card>
+        <Label>Export for an AI agent</Label>
+        <HelpText>Makes a zip with the diagnostics log, error log, your corrections, settings without keys, and a README that explains the format. Give it to Claude or any agent.</HelpText>
+        <div className="mt-2 flex gap-2">
+          <button className={btn} disabled={!!busy} onClick={async () => {
+            setBusy('export');
+            try { const p = await window.api.exportDiagnostics(); flash('ok', 'Exported: ' + p.split(/[\\/]/).pop()); }
+            catch (e: any) { flash('err', typeof e === 'string' ? e : e?.message || 'Export failed'); }
+            setBusy('');
+          }}>{busy === 'export' ? 'Exporting…' : 'Export Diagnostics'}</button>
+          <button className={btn} disabled={!!busy} onClick={async () => {
+            setBusy('review'); setReport('');
+            try { setReport(await window.api.reviewDiagnostics()); }
+            catch (e: any) { flash('err', typeof e === 'string' ? e : e?.message || 'Review failed'); }
+            setBusy('');
+          }}>{busy === 'review' ? 'Reviewing…' : 'AI review (Groq)'}</button>
+        </div>
+        {report && <pre className="mt-3 whitespace-pre-wrap text-[12px] leading-relaxed text-white/80 bg-white/[0.03] rounded-md p-3 border border-white/10">{report}</pre>}
+      </Card>
+    </Section>
+  );
+}
+
 function Section({ title, description, children }: { title: string; description: string; children: React.ReactNode }) {
   return (
     <div className="max-w-2xl">
@@ -1324,6 +1658,179 @@ function Section({ title, description, children }: { title: string; description:
 }
 function Card({ children }: { children: React.ReactNode }) {
   return <div className="bg-white/[0.02] border border-white/5 rounded-lg px-4 py-3.5">{children}</div>;
+}
+
+// ── ElevenLabs key repeater ──────────────────────────────────────────────────
+
+/** One row of the ElevenLabs key list. `hint` comes from Rust (masked); `draft`
+ *  only exists while the user is typing a replacement. Test results are held
+ *  in-memory — they're a live probe, not persisted state. */
+interface ElKey {
+  id: string;
+  hint: string;
+  draft?: string;
+  testing?: boolean;
+  status?: 'ok' | 'fail';
+  error?: string;
+  /** Set when the key works but its scope hides the balance. */
+  note?: string;
+  tier?: string;
+  charsUsed?: number;
+  charsLimit?: number;
+  /** Unix seconds when this account's credits refill. */
+  resetAt?: number;
+  /** Last real request said this account is out of credits. */
+  spent?: boolean;
+}
+
+/** Read the key list out of a settings payload, tolerating an absent/legacy field. */
+function readElKeys(s: any): ElKey[] {
+  const raw = Array.isArray(s?.elevenlabsKeys) ? s.elevenlabsKeys : [];
+  return raw.map((r: any, i: number) => ({
+    id: String(r?.id ?? `el_${i}`),
+    hint: String(r?.hint ?? ''),
+  }));
+}
+
+const nfmt = new Intl.NumberFormat('en-US');
+
+/** "26 Nov, 4:47 PM" in the user's local time zone. */
+function fmtReset(unix: number): string {
+  return new Date(unix * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+}
+
+/** Donut showing how much of an account's quota is still available. Grey and
+ *  dashless until a probe has run, so "not checked yet" never looks like zero. */
+function CreditRing({ used, limit, busy }: { used?: number; limit?: number; busy?: boolean }) {
+  const R = 13;
+  const C = 2 * Math.PI * R;
+  const known = used != null && limit != null && limit > 0;
+  const remaining = known ? Math.max(limit - used, 0) : 0;
+  const frac = known ? Math.min(remaining / limit, 1) : 0;
+  const pct = Math.round(frac * 100);
+  // Red once nearly spent, so a key about to fail over is visible at a glance.
+  const color = !known ? '#ffffff30' : pct <= 15 ? '#f87171' : pct <= 40 ? '#fbbf24' : '#34d399';
+
+  return (
+    <div
+      className="relative shrink-0 w-9 h-9"
+      title={
+        known
+          ? `${nfmt.format(remaining)} of ${nfmt.format(limit!)} credits left — ${100 - pct}% used`
+          : 'Credits not checked yet'
+      }
+    >
+      {/* The spinner animates the whole SVG, not the arc: a CSS transform on an
+          inner <circle> would override its rotate() attribute rather than
+          compose with it, and would spin about the wrong origin. */}
+      <svg width="36" height="36" viewBox="0 0 36 36" className={busy ? 'animate-spin' : undefined}>
+        {!busy && <circle cx="18" cy="18" r={R} fill="none" stroke="#ffffff14" strokeWidth="3" />}
+        {busy ? (
+          <circle
+            cx="18" cy="18" r={R} fill="none" stroke="#ffffff55" strokeWidth="3"
+            strokeDasharray={`${C * 0.25} ${C}`} strokeLinecap="round"
+          />
+        ) : known ? (
+          <circle
+            cx="18" cy="18" r={R} fill="none" stroke={color} strokeWidth="3"
+            strokeDasharray={C} strokeDashoffset={C * (1 - frac)} strokeLinecap="round"
+            transform="rotate(-90 18 18)"
+          />
+        ) : null}
+      </svg>
+      {!busy && (
+        <div
+          className="absolute inset-0 flex items-center justify-center text-[9px] font-semibold tabular-nums"
+          style={{ color: known ? color : '#ffffff40' }}
+        >
+          {known ? `${pct}%` : '–'}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ElKeyRow({ row, index, onChange, onSave, onRemove, onTest }: {
+  row: ElKey;
+  index: number;
+  onChange: (patch: Partial<ElKey>) => void;
+  onSave: (raw: string) => void;
+  onRemove: () => void;
+  onTest: () => void;
+}) {
+  // A saved row shows its mask until the user clicks Change (which sets draft='').
+  const editing = row.draft !== undefined || !row.hint;
+  const remaining =
+    row.charsUsed != null && row.charsLimit != null
+      ? Math.max(row.charsLimit - row.charsUsed, 0)
+      : null;
+
+  return (
+    <div className="bg-white/[0.02] border border-white/5 rounded-md px-3 py-2.5">
+      <div className="flex items-center gap-2">
+        <span className="text-[10px] text-white/30 w-4 shrink-0">{index + 1}.</span>
+        {editing ? (
+          <>
+            <input
+              value={row.draft ?? ''}
+              onChange={(e) => onChange({ draft: e.target.value })}
+              placeholder="sk_..."
+              type="password"
+              className="flex-1 min-w-0 bg-[#1a1a22] border border-white/10 rounded px-2 py-1.5 text-[12px] font-mono outline-none focus:border-blue-500"
+            />
+            <button
+              onClick={() => onSave(row.draft ?? '')}
+              className="shrink-0 px-2.5 py-1.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold"
+            >Save</button>
+            {/* Only offered once a key exists — there is nothing to fall back to
+                on a brand-new row, which stays in edit mode until saved. */}
+            {row.hint && (
+              <button
+                onClick={() => onChange({ draft: undefined })}
+                className="shrink-0 px-2.5 py-1.5 rounded bg-white/5 hover:bg-white/10 text-white/60 text-[11px]"
+              >Cancel</button>
+            )}
+          </>
+        ) : (
+          <>
+            <CreditRing used={row.charsUsed} limit={row.charsLimit} busy={row.testing} />
+            <span className="flex-1 min-w-0 truncate text-[12px] font-mono text-white/50">{row.hint}</span>
+            <button
+              onClick={() => onChange({ draft: '' })}
+              className="shrink-0 px-2.5 py-1.5 rounded bg-white/5 hover:bg-white/10 text-white/70 text-[11px]"
+            >Change</button>
+            <button
+              onClick={onTest}
+              disabled={row.testing}
+              className="shrink-0 px-2.5 py-1.5 rounded bg-white/5 hover:bg-white/10 text-white/70 text-[11px] disabled:opacity-50"
+            >{row.testing ? 'Testing…' : 'Test'}</button>
+          </>
+        )}
+        <button
+          onClick={onRemove}
+          aria-label={`Remove key ${index + 1}`}
+          className="shrink-0 px-2 py-1.5 rounded bg-red-600/15 hover:bg-red-600/30 text-red-400 text-[11px]"
+        >Remove</button>
+      </div>
+
+      {row.status === 'ok' && (
+        row.note ? (
+          <div className="text-[11px] text-amber-400/80 mt-1.5 ml-6">✓ {row.note}</div>
+        ) : (
+          <div className="text-[11px] text-white/45 mt-1.5 ml-6">
+            {row.tier ? `${row.tier} · ` : ''}
+            {remaining !== null && row.charsLimit != null
+              ? `${nfmt.format(remaining)} of ${nfmt.format(row.charsLimit)} credits left`
+              : 'Working'}
+            {row.resetAt ? ` · resets ${fmtReset(row.resetAt)}` : ''}
+          </div>
+        )
+      )}
+      {row.status === 'fail' && (
+        <div className="text-[11px] text-red-400 mt-1.5 ml-6">✕ {row.error ?? 'Test failed'}</div>
+      )}
+    </div>
+  );
 }
 function Label({ children, colorClass = 'text-white/85' }: { children: React.ReactNode; colorClass?: string }) {
   return <div className={`text-xs font-semibold ${colorClass} mb-1`}>{children}</div>;

@@ -52,6 +52,8 @@ const api: Window['api'] = {
   // ── Settings & windows ──
   getSettings: () => invoke('get_settings'),
   setSettings: (patch: any) => invoke('set_settings', { patch }),
+  // Takes the row id, not the key — the plaintext stays in Rust.
+  testElevenLabsKey: (id: string) => invoke('test_elevenlabs_key', { id }),
   openSettings: () => invoke('open_settings'),
   closeWindow: () => invoke('close_window'),
   minimizeWindow: () => invoke('minimize_window'),
@@ -93,15 +95,29 @@ const api: Window['api'] = {
 
   // ── Appearance ──
   onAppearanceChange: (cb) => sub('appearance:changed', cb),
+  onSettingsChange: (cb) => sub('settings:changed', cb),
+  onLivePartial: (cb) => sub('live:partial', cb),
+  onLiveCommitted: (cb) => sub('live:committed', cb),
+  onLiveError: (cb) => sub('live:error', cb),
+  onDictationNotice: (cb) => sub('dictation:notice', cb),
+  retryLast: () => invoke('retry_last'),
+  logError: (message: string) => invoke('log_error', { message }),
+  lastDictationText: () => invoke('last_dictation_text'),
+  submitCorrection: (original: string, corrected: string) => invoke('submit_correction', { original, corrected }),
+  correctionSuggestions: () => invoke('correction_suggestions'),
+  dismissSuggestion: (key: string) => invoke('dismiss_suggestion', { key }),
+  exportDiagnostics: () => invoke('export_diagnostics'),
+  reviewDiagnostics: () => invoke('review_diagnostics'),
+  setMicBarExpanded: (expanded: boolean) => invoke('set_mic_bar_expanded', { expanded }),
+  ensurePastePermission: () => invoke('ensure_paste_permission'),
+  cliPath: () => invoke('cli_path'),
 
-  // ── BizGrowHub auth + license ──
-  startBrowserLogin: () => invoke('start_browser_login'),
-  cancelBrowserLogin: () => invoke('cancel_browser_login'),
-  logout: () => invoke('logout'),
-  authStatus: () => invoke('auth_status'),
-  openSubscribe: () => invoke('open_subscribe'),
-  openRegister: () => invoke('open_register'),
-  onAuthChange: (cb) => sub('auth:changed', cb),
+  // ── Live transcription (realtime STT) ──
+  liveStart: (inputLang?: string) => invoke('live_start', { forceLang: inputLang }),
+  livePush: (chunk: string) => invoke('live_push', { chunk }),
+  liveStop: (inputLang?: string, durationMs?: number) =>
+    invoke('live_stop', { forceLang: inputLang, durationMs }),
+
 
   // ── App updates ──
   updateInfo: (forceCheck?: boolean) => invoke('update_info', { forceCheck: forceCheck ?? false }),
@@ -143,11 +159,27 @@ installTauriApi();
 
 // Mirror the preload's ambient type so the React code type-checks under the
 // Tauri build (where electron/preload/index.ts is not part of the program).
+export type Suggestion = { key: string; from: string; to: string; count: number };
+
 declare global {
   interface Window {
     api: {
       getSettings: () => Promise<any>;
       setSettings: (patch: any) => Promise<any>;
+      testElevenLabsKey: (id: string) => Promise<{
+        ok: boolean;
+        /** Key authenticated but its scope hides the balance. */
+        restricted?: boolean;
+        /** Last real request hit this account's quota. */
+        spent?: boolean;
+        note?: string;
+        tier?: string;
+        charsUsed?: number | null;
+        charsLimit?: number | null;
+        /** Unix seconds when the account's credits refill. */
+        resetAt?: number | null;
+        error?: string;
+      }>;
       openSettings: () => Promise<void>;
       closeWindow: () => Promise<void>;
       minimizeWindow: () => Promise<void>;
@@ -172,13 +204,30 @@ declare global {
       whisperDeleteModel: (name: string) => Promise<boolean>;
       onWhisperDownloadProgress: (cb: (data: { model: string; pct: number }) => void) => () => void;
       onAppearanceChange: (cb: (data: { theme: string; widgetStyle: string }) => void) => () => void;
-      startBrowserLogin: () => Promise<{ ok: boolean; error?: string }>;
-      cancelBrowserLogin: () => Promise<{ ok: boolean }>;
-      logout: () => Promise<{ ok: boolean }>;
-      authStatus: () => Promise<{ loggedIn: boolean; active: boolean; email: string; offline?: boolean }>;
-      openSubscribe: () => Promise<void>;
-      openRegister: () => Promise<void>;
-      onAuthChange: (cb: (data: { active: boolean; loggedIn: boolean; email: string }) => void) => () => void;
+      /** Fired after any settings write, so non-focusable windows can re-read. */
+      onSettingsChange: (cb: () => void) => () => void;
+      /** Realtime partial transcript — preview only, revised as the server refines it. */
+      onLivePartial: (cb: (text: string) => void) => () => void;
+      /** A phrase the server has finalised. Preview only; liveStop returns the paste text. */
+      onLiveCommitted: (cb: (text: string) => void) => () => void;
+      /** Terminal socket failure. The session is over — anything said after is lost. */
+      onLiveError: (cb: (message: string) => void) => () => void;
+      /** A backend notice to show in the mic bar, e.g. a failed tray retry. */
+      onDictationNotice: (cb: (message: string) => void) => () => void;
+      retryLast: () => Promise<string>;
+      logError: (message: string) => Promise<void>;
+      lastDictationText: () => Promise<string>;
+      submitCorrection: (original: string, corrected: string) => Promise<{ substitutions: [string, string][]; suggestions: Suggestion[] }>;
+      correctionSuggestions: () => Promise<Suggestion[]>;
+      dismissSuggestion: (key: string) => Promise<void>;
+      exportDiagnostics: () => Promise<string>;
+      reviewDiagnostics: () => Promise<string>;
+      setMicBarExpanded: (expanded: boolean) => Promise<void>;
+      ensurePastePermission: () => Promise<boolean>;
+      cliPath: () => Promise<string>;
+      liveStart: (inputLang?: string) => Promise<void>;
+      livePush: (chunk: string) => Promise<void>;
+      liveStop: (inputLang?: string, durationMs?: number) => Promise<string>;
       updateInfo: (forceCheck?: boolean) => Promise<{ current: string; latest: { version: string; notes?: string[]; releasedAt?: string } | null; updateAvailable: boolean; downloaded: boolean }>;
       updateDownload: () => Promise<void>;
       updateInstall: () => Promise<void>;
